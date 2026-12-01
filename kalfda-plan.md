@@ -152,15 +152,87 @@ kalf build
 ```
 would build the function locally.
 
-TODO: How does the scaffolding and building really works?
-Perhaps the Runtime is just two Containerfiles (one for scaffolding and one for building, or perhaps to ensure consistency, the scaffolding is a necessary part of building?), with some runtime contract on the images used (e.g. an executable /bin/scaffold that would expect a workdir with the function sources would apply the current scaffolding? (updating the go.mods/pom.xmls with current versions and the boilerplate code... ), where the build part would be independent, and expect a fully-scaffolded (or just plain buildable) source code.
+How the scaffolding and building really works
+----------------------------------------------
 
-The important thing is that the runtimes configuration be static enough, so that the actual security updates are all coming by the nature of just using current images (that are somehow used in the Runtime configuration) / and rebuilding whenever the images are updated.
+(The core of this has been validated as a proof-of-concept using only local
+podman and Containerfiles - see scaffolding-poc/ in this repository. It 
+needs no operator, no CRDs and no cluster, and the design below maps 1:1
+onto what the Runtime and Function CRs would eventually carry.)
 
-Can we have 
+A Runtime is an image with a small contract: a set of well-known entry
+points (and self-describing metadata), built on top of a language toolchain
+image (e.g. `registry.access.redhat.com/hi/go:latest`):
 
-Using registry.access.redhat.com/hi/go:latest for building the go sources, then some
-vendor.com/kalfda-go-runtime image that contains the scaffolding logic (perhaps in source for, relaying on the registry.access.redhat.com/hi/go:latest to build it), 
-and then then a registry.access.redhat.com/hi/core-runtime:latest to use as the final runtime image (into which a built binary is copied)
+* `/bin/create`  - initialize a new function directory: writes the initial
+  *user-owned* files (`kalf.yaml` and a handler stub from runtime-owned
+  templates) and then runs the scaffold. It must refuse to overwrite
+  existing user files. This is what `kalf create` invokes.
+* `/bin/scaffold` - refresh mode: expects an existing function source tree
+  (with `kalf.yaml`), and (re)generates all boilerplate: the language
+  dependency manifest (`go.mod` / `pom.xml` - the *only* place versions
+  exist), the `main()`/server wiring, event-type dispatch, and the managed
+  framework library sources. It must be idempotent and may only ever write
+  *runtime-owned* files (generated files are kept clearly separated, e.g.
+  under `.kalfda/` and/or gitignored, so nothing generated is ever
+  committed). This is what `kalf refresh` invokes (with the source tree
+  volume-mounted), so local dev and CI builds use byte-identical
+  scaffolding logic.
+* `/bin/build`   - expects a fully scaffolded source tree and produces a
+  runnable artifact (e.g. `bin/function`).
+* `/bin/meta`    - prints the runtime's self-description (its name and the
+  final base runtime image) from a `runtime.yaml` inside the image. Tooling
+  uses this so it never has to hardcode or cache runtime facts.
 
+The important property: the final base runtime image (e.g.
+`registry.access.redhat.com/hi/core-runtime:latest`) is *runtime-owned*
+state, exactly like dependency versions. Functions never record it - not in
+`kalf.yaml`, not in the Function CR. A security update is therefore always
+just: rebuild the runtime image (which picks up fresh toolchain/base images
+and fresh pinned dependencies) and rebuild the functions. No function
+repository ever needs to change.
+
+Building a function is a single generic, runtime-agnostic multi-stage
+Containerfile, parameterized with the runtime image (resolved via the
+Runtime CR / `kalf.yaml` `runtime:` field) and the base image (resolved from
+the runtime itself):
+
+```
+ARG RUNTIME_IMAGE   # e.g. vendor.com/kalfda-go-runtime
+ARG BASE_IMAGE      # e.g. registry.access.redhat.com/hi/core-runtime
+
+FROM ${RUNTIME_IMAGE} AS scaffold   # 1. fresh scaffold always applied on
+COPY . /src/                        #    top of the committed (boilerplate-
+RUN /bin/scaffold /src              #    free) function sources
+
+FROM ${RUNTIME_IMAGE} AS build      # 2. compile with the runtime's build
+COPY --from=scaffold /src /src      #    logic
+RUN /bin/build /src
+
+FROM ${BASE_IMAGE}                  # 3. only the artifact goes into the
+COPY --from=build /src/bin/function /bin/function   # minimal managed base
+```
+
+This guarantees consistency: the scaffolding is a necessary part of every
+build (a function is *never* built from its committed sources alone, but
+always from fresh-scaffold-on-top-of-sources), and the build steps are fully
+determined by the current runtime image.
+
+Runtime extensions (e.g. `acme-go` extending `vendor-go-aws`) are simply
+runtime images whose Containerfile `FROM`s the base runtime image and adds
+extra scaffolding logic and/or managed sources, inheriting its entry points.
+
+The local CLI (`kalf`) stays a thin wrapper around podman with the images
+above:
+
+```
+kalf create --runtime acme-go --eventtype com.amazonaws.s3.ObjectCreated foo_processor
+kalf refresh   # podman run -v $(pwd):/src <runtime-image> /bin/scaffold /src
+kalf build     # podman build -f Containerfile.function (with ARGs from above)
+```
+
+On the cluster, the same contract maps onto the CRs: the Runtime CR
+specifies the scaffold/build image(s), the base runtime image and scaffold
+parameters; the Function CR only specifies the runtime reference and the
+scaffold configuration (e.g. eventtype) - never any image versions.
 
