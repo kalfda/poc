@@ -1,0 +1,13 @@
+apiVersion: git.kalfda.org/v1alpha1
+kind: RepositoryClaim
+metadata:
+  name: foo-processor
+  namespace: foobar
+spec:
+  # repositoryName: foo-processor  # defaults to metadata.name
+  # organization: my-org           # defaults to the claim's namespace
+  description: "kalfda function foo-processor"
+  credentialsSecret: foo-processor-git-credentials
+  # alternatively (or additionally) register an SSH deploy key:
+  # sshPublicKey: |
+  #   ssh-ed25519 AAAA... user@example

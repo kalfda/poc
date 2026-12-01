@@ -1,0 +1,6 @@
+## Append samples of your project ##
+resources:
+- git_v1alpha1_repositoryclaim.yaml
+- git_v1alpha1_repository.yaml
+- git_v1alpha1_gitserver.yaml
+# +kubebuilder:scaffold:manifestskustomizesamples
