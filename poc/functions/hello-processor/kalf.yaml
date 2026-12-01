@@ -1,0 +1,3 @@
+language: go
+runtime: vendor-go
+eventtype: com.acme.OrderCreated

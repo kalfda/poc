@@ -1,0 +1,27 @@
+# Generic function build Containerfile - this is what `kalf build` invokes.
+# It is runtime-agnostic: the runtime-specific logic lives entirely in the
+# scaffold image's /bin/scaffold and /bin/build (the "Runtime CRD" contract).
+#
+# The build context is the function's source directory.
+ARG RUNTIME_IMAGE
+ARG BASE_IMAGE
+
+# 1. Scaffold: fresh runtime-generated boilerplate always applied on top of
+#    the committed (boilerplate-free) function sources.
+FROM ${RUNTIME_IMAGE} AS scaffold
+WORKDIR /src
+COPY . /src/
+RUN /bin/scaffold /src
+
+# 2. Build: compile the scaffolded tree using the runtime's build logic.
+FROM ${RUNTIME_IMAGE} AS build
+COPY --from=scaffold /src /src
+WORKDIR /src
+RUN /bin/build /src
+
+# 3. Final: only the binary goes into the minimal managed base runtime image.
+FROM ${BASE_IMAGE}
+COPY --from=build /src/bin/function /bin/function
+EXPOSE 8080
+USER 1001
+ENTRYPOINT ["/bin/function"]

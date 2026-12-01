@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# kalf - proof-of-concept CLI for the kalfda runtime scaffolding/build model.
+# Everything is done with local podman + Containerfiles.
+set -euo pipefail
+
+LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+usage() {
+    cat <<EOF
+Usage:
+  kalf build-runtime <runtime-dir> [--name NAME]   Build a runtime scaffold image
+                                                   (default name: kalfda-runtime-<dir>)
+  kalf create [--eventtype TYPE] [name]  Create a new function in ./<name>
+                                                   (default: current dir name)
+  kalf refresh [dir]        Scaffold into the local checkout (for local dev)
+  kalf build [dir]          Build the function image
+  kalf run [dir]            Run the built function image locally
+EOF
+    exit 1
+}
+
+# minimal kalf.yaml parsing: key: value
+kalf_yaml_get() {
+    local dir="$1" key="$2"
+    sed -n "s/^[[:space:]]*${key}:[[:space:]]*//p" "$dir/kalf.yaml" | head -1
+}
+
+func_dir() {
+    local dir="${1:-.}"
+    dir="$(cd "$dir" && pwd)"
+    if [ ! -f "$dir/kalf.yaml" ]; then
+        echo "ERROR: no kalf.yaml in $dir" >&2; exit 1
+    fi
+    echo "$dir"
+}
+
+func_name() { basename "$(func_dir "$1")"; }
+
+cmd_build_runtime() {
+    local dir="${1:?runtime dir required}"; shift || true
+    local name="kalfda-runtime-$(basename "$(cd "$dir" && pwd)")"
+    if [ "${1:-}" = "--name" ]; then name="$2"; fi
+    podman build -t "$name" "$dir"
+    echo "Runtime image: $name"
+}
+
+cmd_create() {
+    local runtime="${KALF_RUNTIME:-vendor-go}" eventtype="http" name=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --runtime)   runtime="$2"; shift 2 ;;
+            --eventtype) eventtype="$2"; shift 2 ;;
+            *) name="$1"; shift ;;
+        esac
+    done
+    [ -n "$name" ] || name="$(basename "$(pwd)")"
+
+    # Mount the parent so the runtime image can create ./<name> itself.
+    local target; target="$(pwd)/$name"
+    if [ -e "$target" ]; then
+        echo "ERROR: $target already exists" >&2; exit 1
+    fi
+    podman run --rm \
+        -v "$(pwd):/work:Z" \
+        "kalfda-runtime-$runtime" \
+        /bin/create --eventtype "$eventtype" "/work/$name"
+    echo "Created $target - try: kalf build $name"
+}
+
+cmd_refresh() {
+    local dir; dir="$(func_dir "${1:-.}")"
+    local runtime eventtype
+    runtime="$(kalf_yaml_get "$dir" runtime)"
+    eventtype="$(kalf_yaml_get "$dir" eventtype)"    podman run --rm \
+        -v "$dir:/src:Z" \
+        -e KALFDA_EVENTTYPE="${eventtype:-http}" \
+        "kalfda-runtime-$runtime" \
+        /bin/scaffold /src
+    echo "Refreshed scaffold in $dir/.kalfda/"
+}
+
+cmd_build() {
+    local dir; dir="$(func_dir "${1:-.}")"
+    local runtime base image
+    runtime="$(kalf_yaml_get "$dir" runtime)"
+    # The base image is runtime-owned state: ask the runtime image itself
+    # (its /bin/meta), so it can never go stale in a function's kalf.yaml.
+    base="$(podman run --rm "kalfda-runtime-$runtime" /bin/meta | sed -n 's/^baseImage:[[:space:]]*//p')"
+    if [ -z "$base" ]; then
+        echo "ERROR: runtime kalfda-runtime-$runtime did not report a baseImage" >&2; exit 1
+    fi
+    image="$(func_name "$dir")"
+    podman build \
+        -f "$LIB_DIR/Containerfile.function" \
+        --build-arg RUNTIME_IMAGE="kalfda-runtime-$runtime" \
+        --build-arg BASE_IMAGE="$base" \
+        -t "$image" \
+        "$dir"
+    echo "Function image: $image"
+}
+
+cmd_run() {
+    local dir; dir="$(func_dir "${1:-.}")"
+    podman run --rm -p 8080:8080 "$(func_name "$dir")"
+}
+
+case "${1:-}" in
+    build-runtime) shift; cmd_build_runtime "$@" ;;
+    create)        shift; cmd_create "$@" ;;
+    refresh)       shift; cmd_refresh "$@" ;;
+    build)         shift; cmd_build "$@" ;;
+    run)           shift; cmd_run "$@" ;;
+    *) usage ;;
+esac
