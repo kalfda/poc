@@ -40,6 +40,11 @@ echo ">>> deploying gitea into namespace $OPERATOR_NS (rootless, sqlite, PVC)"
 # kubelet chowns the PVC for us.
 FS_GROUP=$(kubectl get ns $OPERATOR_NS -o jsonpath='{.metadata.annotations.openshift\.io/sa\.scc\.supplemental-groups}' | cut -d/ -f1)
 echo "    using fsGroup $FS_GROUP"
+# SSH access: the rootless gitea image runs its SSH server on 2222; expose
+# it via a NodePort so it is reachable from outside the cluster.
+NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+SSH_NODEPORT=30222
+echo "    ssh via nodeport $NODE_IP:$SSH_NODEPORT"
 kubectl apply -f - <<EOF
 apiVersion: v1
 kind: Namespace
@@ -64,6 +69,9 @@ metadata:
   namespace: $OPERATOR_NS
 spec:
   replicas: 1
+  # sqlite on a RWO PVC: only one pod may mount/use it at a time
+  strategy:
+    type: Recreate
   selector:
     matchLabels: {app: gitea}
   template:
@@ -80,8 +88,18 @@ spec:
           value: "true"
         - name: GITEA__service__DISABLE_REGISTRATION
           value: "true"
+        # SSH server (reachable via the NodePort service below)
+        - name: GITEA__server__START_SSH_SERVER
+          value: "true"
+        - name: GITEA__server__SSH_LISTEN_PORT
+          value: "2222"
+        - name: GITEA__server__SSH_DOMAIN
+          value: "$NODE_IP"
+        - name: GITEA__server__SSH_PORT
+          value: "$SSH_NODEPORT"
         ports:
         - containerPort: 3000
+        - containerPort: 2222
         volumeMounts:
         - name: data
           mountPath: /var/lib/gitea
@@ -113,6 +131,19 @@ spec:
   ports:
   - port: 3000
     targetPort: 3000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gitea-ssh
+  namespace: $OPERATOR_NS
+spec:
+  type: NodePort
+  selector: {app: gitea}
+  ports:
+  - port: 2222
+    targetPort: 2222
+    nodePort: $SSH_NODEPORT
 ---
 apiVersion: route.openshift.io/v1
 kind: Route
@@ -228,6 +259,12 @@ kubectl wait --for=condition=Ready gitserver/gitea --timeout=60s
 
 echo ">>> creating RepositoryClaim in namespace $DEMO_NS"
 kubectl create namespace $DEMO_NS --dry-run=client -o yaml | kubectl apply -f -
+# Throwaway SSH keypair: the public key is registered as a read-only deploy
+# key on the provisioned repository; the private key is used for the SSH
+# clone test below.
+rm -f /tmp/git-poc-sshkey /tmp/git-poc-sshkey.pub
+ssh-keygen -q -t ed25519 -N "" -f /tmp/git-poc-sshkey
+SSH_PUB=$(cat /tmp/git-poc-sshkey.pub)
 kubectl apply -f - <<EOF
 apiVersion: git.kalfda.org/v1alpha1
 kind: RepositoryClaim
@@ -237,6 +274,7 @@ metadata:
 spec:
   description: "kalfda function $CLAIM"
   credentialsSecret: $CLAIM-git-credentials
+  sshPublicKey: "$SSH_PUB"
 EOF
 
 echo ">>> waiting for claim to become ready"
@@ -254,6 +292,13 @@ echo "    $URL"
 URL="${URL/localhost:3000/$USERNAME:$PASSWORD@localhost:3000}"
 URL="${URL/$GITEA_HOST/$USERNAME:$PASSWORD@$GITEA_HOST}"
 rm -rf /tmp/git-poc-clone && git clone "$URL" /tmp/git-poc-clone && ls -la /tmp/git-poc-clone
+
+echo ">>> cloning the provisioned repository over SSH (via nodeport $NODE_IP:$SSH_NODEPORT)"
+SSH_URL=$(kubectl get -n $DEMO_NS repositoryclaim $CLAIM -o jsonpath='{.status.cloneUrlSSH}')
+echo "    $SSH_URL"
+rm -rf /tmp/git-poc-clone-ssh
+GIT_SSH_COMMAND="ssh -i /tmp/git-poc-sshkey -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null" \
+  git clone "$SSH_URL" /tmp/git-poc-clone-ssh && ls /tmp/git-poc-clone-ssh
 
 echo
 if $IN_CLUSTER; then
