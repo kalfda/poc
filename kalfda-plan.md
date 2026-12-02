@@ -831,6 +831,14 @@ it deletes nothing) - the same request/realization split as
 RepositoryClaim -> Repository, one level up. The local flow never touches
 it: `kalf create` + push + apply a Function works exactly as before.
 
+(`kalf create --remote` is thin sugar over this CR and nothing more: it
+renders and `oc apply`s a FunctionRequest with the given
+`--runtime`/`--interface`/`--eventtype` flags, then reports the clone URL
+from the request's status. It does not build, push or clone anything
+itself - everything happens server-side, exactly as for the console
+plugin. Both flows produce byte-identical CRs, so the CLI and the
+console are guaranteed to converge on the same result.)
+
 **`FunctionBuild`** - an immutable record of one build. Created by the
 operator (on push, runtime-input change, manual rebuild annotation) or,
 directly by users/CI for candidate builds. The spec is a disjunction of
@@ -1212,9 +1220,27 @@ One autoscaling substrate for all modes; Knative is deliberately not used:
   consumer lag.
 
 Accepted property (not a bug): with scale-to-zero, the first event after
-idle waits for pod start (~seconds) - KEDA activates the pod *because*
-messages exist (for http, because requests are queued at the
-interceptor).
+idle waits for the pod to start - but the honest budget is more than
+"~seconds": it is the KEDA scaler poll interval (the *dominant* term -
+KEDA's default `pollingInterval` is 30s; the operator tunes it lower on
+the ScaledObjects it generates, since functions are the entire point of
+the cluster, trading poll load against activation latency across the
+fleet), plus image pull (mitigated by design: the build story produces
+minimal final-base images), plus runtime init (near-instant for Go,
+seconds for JVM - the enterprise Java runtime is a first-class citizen,
+so this term is real).
+
+The default is nonetheless `minScale: 0`, deliberately: **queue semantics
+make cold start a latency cost, never a correctness cost** - the SQS
+message waits in the queue (Kafka lag accumulates) until the consumer
+exists, and at-least-once delivery is untouched. Contrast the http mode,
+where the interceptor must hold requests in memory during cold start.
+Queues are the *safer* place for scale-to-zero, and the platform's
+economic pitch ("lots of services don't have to run all the time")
+depends on 0 being the fleet-wide default. `minScale: 1` per
+FunctionDeployment is the documented escape hatch for latency-sensitive
+consumers; KEDA's activation threshold (activate from zero only once N
+messages are queued) is a noise-reduction knob for chatty queues.
 
 Platform prerequisites: Tekton (OpenShift Pipelines), the Custom Metrics
 Autoscaler operator (KEDA) with its HTTP add-on, and the in-cluster git
