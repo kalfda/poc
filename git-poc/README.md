@@ -98,6 +98,12 @@ OpenShift specifics handled by the script:
   image needs writable `/var/lib/gitea` (a PVC, chowned via an `fsGroup`
   taken from the namespace's `supplemental-groups` SCC annotation) and
   `/etc/gitea` (an emptyDir),
+- the deployment uses strategy `Recreate` (sqlite on a RWO PVC must never
+  be mounted by two pods at once), and exposes Gitea's SSH server
+  (rootless image, port 2222) via a **NodePort service** (`30222` on the
+  node's internal IP), so SSH clones with deploy keys work from outside
+  the cluster too. The demo registers a throwaway ed25519 key as a
+  read-only deploy key and clones over `ssh://git@<node-ip>:30222/...`.
 - images must be fully qualified (`docker.io/gitea/gitea:1.24-rootless`).
 
 Cleanup:
@@ -108,9 +114,9 @@ kubectl delete namespace kalfda-git test-git   # also removes PVC + route
 kubectl delete clusterrole manager-role clusterrolebinding kalfda-git-operator  # --in-cluster only
 ```
 
-SSH access is not wired up in the OpenShift variant (Routes are HTTP only;
-SSH would need a LoadBalancer/TCP ingress); use the credentials Secret for
-HTTP(S) clones there.
+The claim's `status.cloneUrlSSH` points at the NodePort
+(`ssh://git@<node-ip>:30222/...`); to use it, register an SSH public key
+via `spec.sshPublicKey` on the claim.
 
 ## Caveats
 
