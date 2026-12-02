@@ -781,9 +781,13 @@ Function->PipelineRun seam, but an avoidable extra dependency for now),
 and operator-spawned buildah pods (fine for an MVP, but reinvents status,
 logs, retries and concurrency that Tekton provides for free).
 On the serving side: Knative Serving/Eventing (rejected for now - one
-substrate, KEDA, covers both http triggers (http add-on, scale-to-zero)
-and queue triggers (native scalers), and Knative Eventing's
-broker/channel machinery is avoidable given adapters + Triggers; it
+substrate, KEDA, covers both http triggers (HTTP add-on via the
+supported CMA operator, scale-to-zero) and queue triggers (native
+scalers), and Knative Eventing's broker/channel machinery is avoidable
+given adapters + Triggers; on OpenShift, Knative is available as the
+supported OpenShift Serverless operator and its activator plays the same
+cold-start buffering role as the HTTP add-on's interceptor, so the
+difference is less "extra components" than "extra object model" - it
 remains a possible future swap behind the Trigger->workload seam).
 
 Function lifecycle: Function, FunctionBuild, FunctionDeployment
@@ -1194,17 +1198,40 @@ One autoscaling substrate for all modes; Knative is deliberately not used:
 
 * `http` triggers (which covers all handler interfaces - `http`,
   `cloudevents`, or any named eventtype delivered over http): Deployment
-  + KEDA HTTPScaledObject (the KEDA http add-on), scaling to zero.
+  + an `InterceptorRoute` (routing + request-rate/concurrency scaling
+  metric) + a plain core `ScaledObject` with an `external-push` trigger
+  pointing at the HTTP add-on's external scaler - scaling to zero. (The
+  HTTP add-on is delivered by the supported Custom Metrics Autoscaler
+  operator, CMA 2.20+; its older `HTTPScaledObject` API is gone - the
+  current API is exactly this InterceptorRoute + ScaledObject pair.)
+  Traffic flows route/ingress -> the add-on's interceptor proxy
+  (cluster-central, `openshift-keda` namespace) -> the function's
+  service; requests are held by the interceptor during cold start.
 * `sqs`/`kafka` triggers: Deployment + KEDA ScaledObject (the
   `aws-sqs-queue` / `kafka` scalers), scaling to zero on queue depth /
   consumer lag.
 
-Accepted property (not a bug): with scale-to-zero on queue modes, the
-first message after idle waits for pod start (~seconds) - KEDA activates
-the pod *because* messages exist.
+Accepted property (not a bug): with scale-to-zero, the first event after
+idle waits for pod start (~seconds) - KEDA activates the pod *because*
+messages exist (for http, because requests are queued at the
+interceptor).
 
-Platform prerequisites: Tekton (OpenShift Pipelines), KEDA and its http
-add-on, and the in-cluster git server.
+Platform prerequisites: Tekton (OpenShift Pipelines), the Custom Metrics
+Autoscaler operator (KEDA) with its HTTP add-on, and the in-cluster git
+server.
+
+The HTTP add-on is the youngest of these dependencies, so its blast
+radius is worth naming: only http-trigger *scale-to-zero* depends on it
+(queue modes use core, long-supported KEDA scalers), and it sits behind
+the Trigger->workload seam - if it proves insufficient, swapping the
+http mode's machinery (e.g. for Knative Serving / OpenShift Serverless,
+whose scale-to-zero is its most mature feature, but which brings the
+whole Serving object model we would mostly ignore) is an
+implementation change behind that seam, not a contract change. (Note
+that Knative is not free of always-on request-path components either -
+its activator plays the same cold-start buffering role as the
+interceptor.) A per-cluster choice between the two fits the same
+precedent as overridable adapter images per TriggerKind.
 
 Delivery semantics: retry and DLQ
 ---------------------------------
