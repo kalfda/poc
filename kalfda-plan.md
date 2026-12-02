@@ -74,15 +74,15 @@ com.acme.OrderShipped           acme-go
 
 Available Event types depend on the language runtime (the language "runtime" or an extension has to provides the event type parsing/conversion. If the actual type is not available, it may be possible to use a generic "http" type (where the http request is passed on to the function, or a "cloudevent", where a generic cloudevent is passed on to the function).
 
-The Runtime CRD specifies the image (or images), and the instructions (Containerfile?) required to scaffold and build a function. Usually it will be a single image, but can be multiple, e.g.
+The Runtime CRD specifies the image (or images), and the instructions (Containerfile?) required to materialize and build a function. Usually it will be a single image, but can be multiple, e.g.
 
-Using registry.access.redhat.com/hi/go:latest for building the go sources, some vendor.com/kalfda-go-runtime image that contains the scaffolding logic (perhaps in source for, relaying on the registry.access.redhat.com/hi/go:latest to build it), and then then a registry.access.redhat.com/hi/core-runtime:latest to use as the final runtime image (into which a built binary is copied)
+Using registry.access.redhat.com/hi/go:latest for building the go sources, some vendor.com/kalfda-go-runtime image that contains the materialization logic (perhaps in source for, relaying on the registry.access.redhat.com/hi/go:latest to build it), and then then a registry.access.redhat.com/hi/core-runtime:latest to use as the final runtime image (into which a built binary is copied)
 
 A custom runtime may extend the process to also add custom source modules, libraries or binaries.
 
-Here, the vendor provids the http and cloudevents in the core "vendor-go" runtime, and the AWS extensions in a "vendor-go-aws" runtime (there may pehraps be a mechanism for runtimes to "extend" another runtime (inheriting their images, and just hooking up an additional image containing additional sources and extending the original scaffolds)
+Here, the vendor provids the http and cloudevents in the core "vendor-go" runtime, and the AWS extensions in a "vendor-go-aws" runtime (there may pehraps be a mechanism for runtimes to "extend" another runtime (inheriting their images, and just hooking up an additional image containing additional sources and extending the original materialization logic)
 
-The company also maintains its own extension image "acme-go", providing a scaffold for the acme events and perhaps includes additional libraries (e.g. which perhaps provides APIs to some internal acme services), which is built on top of vendor-go-aws (and thus also supports everyting that the base runtime supports.
+The company also maintains its own extension image "acme-go", providing the acme event-type templates and glue and perhaps includes additional libraries (e.g. which perhaps provides APIs to some internal acme services), which is built on top of vendor-go-aws (and thus also supports everyting that the base runtime supports.
 
 The cluster-scoped EventTypes CRs may be configured to not list e.g. acme-go for "http" type for whatever reason, or list both the upstream vendor and the company-internal in a specific order (so that the first one would be used by default)
 
@@ -103,7 +103,7 @@ metadata:
 spec:
   language: go
   runtime: acme-go
-  scaffold:
+  template:
     eventtype: com.amazonaws.s3.ObjectCreated
   repository:
     repositoryClaimRef:
@@ -123,26 +123,26 @@ A Function CR can also be created with an existing git repository
       name: ...
 ``` 
 
-The `scaffold` field customizes the scaffolding to be done in the git repository (by passing the specified parameters to the runtimes' scaffolding process)
+The `template` field customizes the function generation (by passing the specified parameters to the runtime's materialization process)
 
-The scaffolding and building process:
+The materialization and building process:
 
-The core principle is that the comitted source code of a function never contains any explicit versions (no go.mods, pom.xmls ...) and no boilerplate code (e.g. the http server bits). The source coude may contain a kalf.yaml, with the same information as on the Function CRD (language/runtime/scaffold config)
+The core principle is that the comitted source code of a function never contains any explicit versions (no go.mods, pom.xmls ...) and no boilerplate code (e.g. the http server bits). The source coude may contain a kalf.yaml, with the same information as on the Function CRD (language/runtime/template config)
 
-To build the function, the comitted source code is always copied on top of the fresh runtime-generated scaffold.
+To build the function, the comitted source code is always copied on top of the fresh runtime-materialized tree.
 
-To develop the functions locally, a CLI tool `kalf` can be used to build the scaffold locally on a checked-out function source (using the kalf.yaml to know which runtime and scaffolding config to use)
+To develop the functions locally, a CLI tool `kalf` can be used to materialize the tree locally on a checked-out function source (using the kalf.yaml to know which runtime and template config to use)
 
 
 ```
-kalf refresh
+kalf materialize
 ```
-would use the current kubeconfig's to fetch and cache the runtime CRD
-(to allow offline-usage, the kalf tool may use a local repository of the runtimes configurations. It should be able to do the scaffolding itself (by invoking the process as described by the Runtime , using its container images)
+would use the current kubeconfig's to fetch and cache the runtime CR
+(to allow offline-usage, the kalf tool may use a local repository of the runtimes configurations. It should be able to do the materialization itself (by invoking the process as described by the Runtime , using its container images)
 
 kalf tool could also be used to create the function from scratch:
 ```
-kalf create --language go --runtime acme-go --eventtype com.amazonaws.s3.ObjectCreated foo_processor
+kalf create --runtime acme-go --eventtype com.amazonaws.s3.ObjectCreated foo_processor
 ```
 Would create kalf.yaml and a file for your function code in the current working directory.
 
@@ -152,7 +152,7 @@ kalf build
 ```
 would build the function locally.
 
-How the scaffolding and building really works
+How the materialization and building really works
 ----------------------------------------------
 
 (The core of this has been validated as a proof-of-concept using only local
@@ -166,19 +166,20 @@ image (e.g. `registry.access.redhat.com/hi/go:latest`):
 
 * `/bin/create`  - initialize a new function directory: writes the initial
   *user-owned* files (`kalf.yaml` and a handler stub from runtime-owned
-  templates) and then runs the scaffold. It must refuse to overwrite
-  existing user files. This is what `kalf create` invokes.
-* `/bin/scaffold` - refresh mode: expects an existing function source tree
+  templates). It must refuse to overwrite existing user files, and it
+  deliberately does NOT materialize - materialization happens at build
+  time (or via `kalf materialize`). This is what `kalf create` invokes.
+* `/bin/materialize` - expects an existing function source tree
   (with `kalf.yaml`), and (re)generates all boilerplate: the language
   dependency manifest (`go.mod` / `pom.xml` - the *only* place versions
   exist), the `main()`/server wiring, event-type dispatch, and the managed
   framework library sources. It must be idempotent and may only ever write
   *runtime-owned* files (generated files are kept clearly separated, e.g.
   under `.kalfda/` and/or gitignored, so nothing generated is ever
-  committed). This is what `kalf refresh` invokes (with the source tree
-  volume-mounted), so local dev and CI builds use byte-identical
-  scaffolding logic.
-* `/bin/build`   - expects a fully scaffolded source tree and produces a
+  committed). This is what `kalf materialize` invokes (via the `src`
+  build target - see below), so local dev and CI builds use byte-identical
+  materialization logic.
+* `/bin/build`   - expects a fully materialized source tree and produces a
   runnable artifact (e.g. `bin/function`).
 * `/bin/meta`    - prints the runtime's self-description (its name and
   self-identifying metadata). The set of input images is *not* smuggled
@@ -187,34 +188,35 @@ image (e.g. `registry.access.redhat.com/hi/go:latest`):
   facts.
 
 The important property: all input images (the final base runtime image,
-the scaffold/build image, any managed-library images) are *runtime-owned*
+the toolkit image, any managed-library images) are *runtime-owned*
 state, exactly like dependency versions. Functions never record them - not
 in `kalf.yaml`, not in the Function CR spec. A security update is therefore
 always just: rebuild whichever runtime input image changed (which picks up
 fresh toolchain/base images and fresh pinned dependencies) and rebuild the
 functions. No function repository ever needs to change.
 
-Building a function is a single generic, runtime-agnostic multi-stage
-Containerfile. A runtime is not necessarily a single image - it is a *graph
+Building a function is done from a single multi-stage Containerfile
+provided by the Runtime (the build never depends on function-specific
+build instructions). A runtime is not necessarily a single image - it is a *graph
 of named input images* plus the Containerfile that composes them. The
 Runtime CR declares the list of named image inputs; the Containerfile
-references them by name (one `ARG` per input). Roles like "scaffold" or
+references them by name (one `ARG` per input). Roles like "toolkit" or
 "final base" are conventions of the runtime's Containerfile, not enforced
 by the platform.
 
-A simple runtime (single image doing scaffold+build, plus a minimal final
+A simple runtime (single image doing materialize+build, plus a minimal final
 base):
 
 ```
-ARG scaffold      # e.g. vendor.com/kalfda-go-runtime
-ARG base          # e.g. registry.access.redhat.com/hi/core-runtime
+ARG toolkit      # e.g. vendor.com/kalfda-go-runtime
+ARG base         # e.g. registry.access.redhat.com/hi/core-runtime
 
-FROM ${scaffold} AS scaffold       # 1. fresh scaffold always applied on
-COPY . /src/                       #    top of the committed (boilerplate-
-RUN /bin/scaffold /src             #    free) function sources
+FROM ${toolkit} AS src            # 1. fresh materialization always applied
+COPY . /src/                      #    on top of the committed (boilerplate-
+RUN /bin/materialize /src         #    free) function sources
 
-FROM ${scaffold} AS build          # 2. compile with the runtime's build
-COPY --from=scaffold /src /src     #    logic
+FROM ${toolkit} AS build          # 2. compile with the runtime's build
+COPY --from=src /src /src         #    logic
 RUN /bin/build /src
 
 FROM ${base}                       # 3. only the artifact goes into the
@@ -226,30 +228,30 @@ ENTRYPOINT ["/bin/function"]
 
 A composite runtime - e.g. an enterprise Java runtime built on a vendor
 OpenJDK base, with independently-versioned managed libraries, each
-contributing dependency fragments that the scaffold merges into the
+contributing dependency fragments that the materialization merges into the
 generated (runtime-owned) root `pom.xml`:
 
 ```
-ARG base              # e.g. registry.access.redhat.com/ubi9/openjdk-21
-ARG scaffold          # vendor.example/kalfda-java-runtime:2.1
-ARG lib_messaging     # registry.acme.example/lib-messaging:1.4
-ARG lib_persistence   # registry.acme.example/lib-persistence:2.0
+ARG base            # e.g. registry.access.redhat.com/ubi9/openjdk-21
+ARG toolkit         # vendor.example/kalfda-java-runtime:2.1
+ARG lib_messaging   # registry.acme.example/lib-messaging:1.4
+ARG lib_persistence # registry.acme.example/lib-persistence:2.0
 
 FROM ${lib_messaging} AS lib_messaging
 FROM ${lib_persistence} AS lib_persistence
 
-FROM ${scaffold} AS scaffold
+FROM ${toolkit} AS src
 COPY . /src/
 # Managed library inputs are materialized into the source tree *before*
-# /bin/scaffold runs, so the scaffold can merge their dependency fragments
-# into the generated pom.xml - and so the "scaffold" target (below) yields
+# /bin/materialize runs, so it can merge their dependency fragments
+# into the generated pom.xml - and so the "src" target (below) yields
 # a complete, IDE-ready tree.
-COPY --from=lib_messaging /opt/lib /src/.kalfda-managed/messaging
-COPY --from=lib_persistence /opt/lib /src/.kalfda-managed/persistence
-RUN /bin/scaffold /src
+COPY --from=lib_messaging /opt/lib /src/.kalfda/managed/messaging
+COPY --from=lib_persistence /opt/lib /src/.kalfda/managed/persistence
+RUN /bin/materialize /src
 
-FROM ${scaffold} AS build
-COPY --from=scaffold /src /src
+FROM ${toolkit} AS build
+COPY --from=src /src /src
 RUN /bin/build /src
 
 FROM ${base}
@@ -264,16 +266,16 @@ extension runtimes can inherit image lists cleanly (see below). Input
 names must be valid ARG identifiers (e.g. `lib_messaging`, not
 `lib-messaging` - Containerfile ARG names cannot contain hyphens).
 
-This guarantees consistency: the scaffolding is a necessary part of every
+This guarantees consistency: materialization is a necessary part of every
 build (a function is *never* built from its committed sources alone, but
-always from fresh-scaffold-on-top-of-sources), and the build steps are
-fully determined by the current runtime inputs.
+always from fresh-materialized-tree-on-top-of-sources), and the build
+steps are fully determined by the current runtime inputs.
 
 Runtime extensions (e.g. `acme-go` extending `vendor-go-aws`) simply
 inherit the parent runtime's image list (adding or overriding entries *by
-name*) and its Containerfile, layering additional scaffolding logic and/or
-managed sources on top of the parent's - the same name-based inheritance
-semantics as the scaffolding itself.
+name*) and its Containerfile, layering additional materialization logic
+and/or managed sources on top of the parent's - the same name-based
+inheritance semantics as the materialization itself.
 
 The extension model: fragments vs. runtime extensions
 -----------------------------------------------------
@@ -287,13 +289,13 @@ Enterprise extensions come in two kinds, and the distinction matters:
 libraries (BOMs, dependencies, properties, configuration fragments,
 event-type templates) ships a *declarative fragment* inside its image -
 never a script. The base runtime defines a versioned fragment schema and
-owns the merge logic in its `/bin/scaffold`. Example: an aws extension of
+owns the merge logic in its `/bin/materialize`. Example: an aws extension of
 a Quarkus/Funqy runtime ships:
 
 ```
 /opt/kalfda/fragment.yaml      # in the aws extension image
 
-apiVersion: kalfda.io/dependencies/v1
+apiVersion: kalfda.org/dependencies/v1
 boms:          # -> merged into the generated <dependencyManagement>
   - io.quarkiverse.amazonservices:quarkus-amazon-services-bom:4.0.0
 dependencies:  # -> merged into the generated <dependencies>
@@ -301,10 +303,10 @@ dependencies:  # -> merged into the generated <dependencies>
   - io.quarkiverse.amazonservices:quarkus-amazon-s3
 ```
 
-The extension's Runtime CR composes it with the base runtime's scaffold
+The extension's Runtime CR composes it with the base runtime's toolkit
 image (reused unchanged), materializing the fragment into
-`.kalfda-managed/aws/` in the Containerfile's scaffold stage. The *base*
-runtime's `/bin/scaffold` then merges every materialized fragment into
+`.kalfda/managed/aws/` in the Containerfile's `src` stage. The *base*
+runtime's `/bin/materialize` then merges every materialized fragment into
 the generated `pom.xml`, with centralized, deterministic semantics:
 
 * entries ordered by `groupId:artifactId` across all fragments
@@ -313,19 +315,19 @@ the generated `pom.xml`, with centralized, deterministic semantics:
   a *hard error* - never silent last-writer-wins
 
 Version pinning stays where it belongs: the Quarkus platform version is
-pinned by the base runtime's scaffold image, the AWS BOM version by the
+pinned by the base runtime's toolkit image, the AWS BOM version by the
 aws extension image, and neither ever appears in a function repository.
 
 Why fragments rather than per-extension grafting scripts: with N
 extensions editing the same generated `pom.xml`, script composition order
-becomes an emergent, untestable property; idempotency of "fresh scaffold
+becomes an emergent, untestable property; idempotency of "fresh materialization
 on top of sources" cannot be guaranteed; and every extension would be
 able to execute arbitrary code inside every function build. The rule:
 **extensions are data; runtimes are code.**
 
 **Runtime extensions (code).** When an extension genuinely needs new
-scaffolding *behavior* (not just new dependencies) - e.g. generating
-event-source glue for SQS - it derives a new scaffold image `FROM` the
+materialization *behavior* (not just new dependencies) - e.g. generating
+event-source glue for SQS - it derives a new toolkit image `FROM` the
 base runtime's, inheriting its entry points, templates and fragment
 merge logic. Runtime-extension authorship is reserved for runtime owners
 (the vendor / the enterprise platform team); ordinary library teams ship
@@ -340,19 +342,19 @@ The Quarkus/Funqy runtime in the PoC also illustrates how little a
 function repo then contains: `kalf.yaml` plus a single Funqy class
 (`src/main/java/function/Function.java`, one `@Funq` method per event
 type - the method generated by `/bin/create` from the eventtype, e.g.
-`com.acme.OrderCreated` -> `onOrderCreated`). The scaffold generates the
-`pom.xml` (Quarkus BOM + funqy + merged extension fragments),
+`com.acme.OrderCreated` -> `onOrderCreated`). Materialization generates
+the `pom.xml` (Quarkus BOM + funqy + merged extension fragments),
 `application.properties`, `.gitignore`; `/bin/build` runs `mvn package`;
 the final stage copies `target/quarkus-app/` into
 `ubi9/openjdk-21-runtime` with `java -jar quarkus-run.jar`.
 
-Local development: the `scaffold` target
-----------------------------------------
+Local development: the `src` target
+----------------------------------
 
-(The PoC initially ran `/bin/scaffold` with a volume mount for `kalf
-refresh` - but that breaks for composite runtimes: the managed library
+(The PoC initially ran `/bin/materialize` with a volume mount for `kalf
+materialize` - but that breaks for composite runtimes: the managed library
 inputs only exist as separate images, reachable solely via multi-stage
-`COPY --from` during a build, so a bare `/bin/scaffold` run could neither
+`COPY --from` during a build, so a bare `/bin/materialize` run could neither
 materialize them into the tree nor merge them into the generated
 dependency manifest. The local tree would be incomplete for IDEs. This
 has been fixed in the PoC - see scaffolding-poc/ - via the mechanism
@@ -360,31 +362,31 @@ below.)
 
 There is exactly one convention beyond "the Runtime brings a
 Containerfile": every runtime's Containerfile must expose a targetable
-stage named `scaffold` that ends with the fully-scaffolded source tree at
+stage named `src` that ends with the fully-materialized source tree at
 `/src` - with all managed inputs already materialized (see the composite
 example above: the `COPY --from` of library inputs happens *inside* the
-scaffold stage, before `/bin/scaffold` runs).
+`src` stage, before `/bin/materialize` runs).
 
 With that, local development needs no separate code path:
 
-* `kalf refresh` = `podman build --target scaffold` (build context = the
+* `kalf materialize` = `podman build --target src` (build context = the
   function checkout, one `--build-arg` per named image input, resolved
   from the Runtime CR / local runtime cache), then export the resulting
   `/src` back over the checkout (`podman create` + `podman cp`). The
   developer's IDE gets the complete tree: user code, generated
   boilerplate, and all managed library sources under `.kalfda/managed/`.
   Because it literally runs the same Containerfile stages the on-cluster
-  build runs, local and cluster scaffolding are byte-identical *by
+  build runs, local and cluster materialization are byte-identical *by
   construction* - for any composite runtime, without the runtime author
   writing any local-dev-specific logic.
 * `kalf create` = run `/bin/create`, which writes *only* the
   git-committable user-owned files: `kalf.yaml` - recording the selected
   runtime name, passed explicitly since composite runtimes share a
-  scaffold image - and a handler stub. It deliberately does NOT scaffold:
+  toolkit image - and a handler stub. It deliberately does NOT materialize:
   this is exactly the file set the operator pushes to a newly provisioned
   git repository when a Function CR (with a RepositoryClaim) is created -
-  nothing generated is ever committed, the scaffold is always re-derived
-  afterwards (via `kalf refresh` or a build).
+  nothing generated is ever committed, the tree is always re-materialized
+  afterwards (via `kalf materialize` or a build).
 * `kalf build` = a full build of the same Containerfile (default/final
   target), with the same ARG resolution.
 
@@ -392,17 +394,17 @@ The local CLI (`kalf`) stays a thin wrapper around podman:
 
 ```
 kalf create --runtime acme-go --eventtype com.amazonaws.s3.ObjectCreated foo_processor
-kalf refresh   # podman build --target scaffold of the runtime's
-               # Containerfile + export of /src into the checkout (see
-               # "Local development: the scaffold target" above)
-kalf build     # podman build -f Containerfile.function (ARGs resolved
-               # from the Runtime CR fetched via the kubeconfig, or its
-               # local runtime cache)
+kalf materialize # podman build --target src of the runtime's
+                # Containerfile + export of /src into the checkout (see
+                # "Local development: the `src` target" above)
+kalf build      # podman build of the runtime's Containerfile (ARGs
+                # resolved from the Runtime CR fetched via the
+                # kubeconfig, or its local runtime cache)
 ```
 
 On the cluster, the same contract maps onto the CRs: the Runtime CR
 specifies the named image inputs and the Containerfile; the Function CR
-only specifies the runtime reference and the scaffold configuration (e.g.
+only specifies the runtime reference and the template configuration (e.g.
 eventtype) - never any image versions.
 
 Building function images on the cluster (Tekton)
@@ -423,7 +425,7 @@ task). For each build of a Function, the operator emits a PipelineRun:
   reproducible and the recorded input digests are guaranteed to match what
   was actually pulled.
 * The build runs the exact same Containerfile that `kalf build` uses
-  locally (byte-identical scaffolding/build logic, one `ARG` per named
+  locally (byte-identical materialization/build logic, one `ARG` per named
   image input).
 * The push step pushes to the configured registry (see below) with an
   immutable tag (e.g. `:<git-sha>` or `:<pipeline-run-name>`) plus a
@@ -452,7 +454,7 @@ Runtime/acme-java status:
   resolvedImages:
     - name: base
       ref: registry.access.redhat.com/ubi9/openjdk-21@sha256:abc...
-    - name: scaffold
+    - name: toolkit
       ref: vendor.example/kalfda-java-runtime@sha256:111...
     - name: lib_messaging
       ref: registry.acme.example/lib-messaging@sha256:def...
@@ -470,7 +472,7 @@ Function/foo_processor status:
     image: image-registry.openshift-image-registry.svc:5000/foobar/foo_processor@sha256:789...
     inputs:
       base: sha256:abc...
-      scaffold: sha256:111...
+      toolkit: sha256:111...
       lib_messaging: sha256:def...
       lib_persistence: sha256:456...
 ```
