@@ -72,8 +72,6 @@ Shows various versions of a vendor-provided runtimes, and a custom enterprise pr
 ```
 $ oc get eventtypes.kalfda.org
 TYPE                            COMMON TRIGGERS
-http                            http
-cloudevents                     any
 com.amazonaws.s3.ObjectCreated  sqs
 com.amazonaws.s3.ObjectDeleted  sqs
 ...
@@ -88,31 +86,47 @@ sqs        queue    kalfda-sqs-adapter    aws-irsa
 kafka      queue    kalfda-kafka-adapter  strimzi-user,sasl-plain
 ```
 
-EventType is a cluster-scoped CRD describing the *payload contract*: the
-event schema and how it maps onto a type-safe handler argument in each
+EventType is a cluster-scoped CRD describing a *named payload contract*:
+the event schema and how it maps onto a type-safe handler argument in each
 language (`com.acme.OrderCreated` -> a Go struct / a Java record, handler
-stub `onOrderCreated`). `commonTriggers` is only a UX default for `kalf
-create` inference - in principle any eventtype can arrive over any trigger
-kind.
+stub `onOrderCreated`). The naming follows CloudEvents on purpose: an
+EventType value *is* a CloudEvents `type` value, and dispatch happens on
+the CloudEvents type (`Ce-Type` header routing, as the PoC does).
+`commonTriggers` is only a UX default for `kalf create` inference - in
+principle any eventtype can arrive over any trigger kind.
 
 TriggerKind (also cluster-scoped) describes the *delivery contract*: how
 events of any eventtype are carried to a function (see "Serving and event
-delivery" below). Note that "http" appears on both sides because the name
-is overloaded, and the two roles are orthogonal: as a *trigger kind* it is
-a transport (how events arrive); as an *eventtype* it is a payload
-contract - "my handler wants the raw HTTP exchange"
-(`Response foo(Request)`), which is only meaningful with the http trigger
-kind. `cloudevents` as an eventtype means "my handler wants a generic
-CloudEvent in, CloudEvent out" (`CloudEvent foo(CloudEvent)`) - and since
-the CloudEvents envelope is transport-neutral, that eventtype works over
-*any* trigger kind. Non-generic eventtypes may opt into the cloudevents
-envelope (delivered with `type:` set to the eventtype name) - which is
-exactly how the PoC's dispatch works (`Ce-Type` header routing).
+delivery" below).
 
-Which runtimes can *parse* which eventtypes is a per-runtime support matrix
-declared in the Runtime CR (see below). If a runtime does not support an
-eventtype, the generic fallbacks are the `http` eventtype (raw request
-passed to the function) or `cloudevents` (generic CloudEvent passed to
+(Naming note: earlier revisions also registered `http` and `cloudevents`
+as eventtypes. They are not eventtypes - they say nothing about the
+payload - but *handler interfaces*: the shape of what is handed to user
+code. The interface is a separate, per-function axis declared in
+kalf.yaml (not a registry entry):
+
+* `typed` (default): one type-safe handler per eventtype
+  (`OrderCreated onOrderCreated(OrderCreated)`);
+* `cloudevents`: a generic CloudEvent in, CloudEvent out
+  (`CloudEvent foo(CloudEvent)`) - since the CloudEvents envelope is
+  transport-neutral, this interface works over *any* trigger kind;
+* `http`: the raw HTTP exchange (`Response foo(Request)`) - only
+  meaningful with the http trigger kind.
+
+Named eventtypes are delivered in a CloudEvents envelope with `type:`
+set to the eventtype name, so `typed` and `cloudevents` compose
+naturally. Interfaces are implemented by runtimes - a small closed set
+to start with; a CRD can be introduced later if custom interfaces are
+ever needed. Note that "http" still appears on both sides of the
+interface / trigger-kind divide, and the two roles are orthogonal: as a
+*trigger kind* it is a transport (how events arrive); as an *interface*
+it is a handler shape (what user code sees).)
+
+Which runtimes can *parse* which eventtypes - and which handler
+interfaces they implement - is a per-runtime support matrix declared in
+the Runtime CR (see below). If a runtime does not support a requested
+eventtype, the generic fallback is the `cloudevents` interface (the
+generic CloudEvent passed to
 the function).
 
 The Runtime CR specifies the image (or images), and the instructions (Containerfile?) required to materialize and build a function. Usually it will be a single image, but can be multiple, e.g.
@@ -121,20 +135,21 @@ Using registry.access.redhat.com/hi/go:latest for building the go sources, some 
 
 A custom runtime may extend the process to also add custom source modules, libraries or binaries.
 
-Here, the vendor provides the `http` and `cloudevents` eventtypes in the
-core "vendor-go" runtime, and the AWS event-type templates and glue in a
-"vendor-go-aws" runtime (there may perhaps be a mechanism for runtimes to
+Here, the vendor provides the handler interfaces and the core eventtype
+templates in the core "vendor-go" runtime, and the AWS event-type
+templates and glue in a "vendor-go-aws" runtime (there may perhaps be a mechanism for runtimes to
 "extend" another runtime (inheriting their images, and just hooking up an
 additional image containing additional sources and extending the original
 materialization logic)
 
 The company also maintains its own extension image "acme-go", providing the acme event-type templates and glue and perhaps includes additional libraries (e.g. which perhaps provides APIs to some internal acme services), which is built on top of vendor-go-aws (and thus also supports everything that the base runtime supports.
 
-The Runtime CR declares, alongside its image inputs and Containerfile, two
-support lists: `eventTypes` (which payloads it can parse / materialize
-typed handlers for) and `triggers` (which delivery modes it implements
-*natively* - e.g. `sqs: native` vs `kafka: adapter`; see "Adapters"
-below). A runtime can be great at parsing S3 events without implementing
+The Runtime CR declares, alongside its image inputs and Containerfile, three
+support lists: `eventTypes` (which payload contracts it can parse /
+materialize typed handlers for), `interfaces` (which handler interfaces
+it implements: `typed`, `cloudevents`, `http`), and `triggers` (which
+delivery modes it implements *natively* - e.g. `sqs: native` vs
+`kafka: adapter`; see "Adapters" below). A runtime can be great at parsing S3 events without implementing
 any SQS consumer glue - the adapter fills that gap.
 
 ```
@@ -185,8 +200,9 @@ A Function CR can also be created with an existing git repository
       name: ...
 ``` 
 
-Note what the Function spec does *not* contain: no runtime, no eventtype,
-no template configuration, not even a create-time "seed". That lives in
+Note what the Function spec does *not* contain: no runtime, no handler
+interface, no eventtypes, no template configuration, not even a
+create-time "seed". That lives in
 kalf.yaml, in the repository - see the authority rule below. There are
 two ways a new function comes into existence:
 
@@ -198,9 +214,9 @@ two ways a new function comes into existence:
 
 The materialization and building process:
 
-The core principle is that the committed source code of a function never contains any explicit versions (no go.mods, pom.xmls ...) and no boilerplate code (e.g. the http server bits). The source code contains a kalf.yaml, which is the *single source of truth* for everything that affects materialization: the runtime reference and the template configuration (e.g. eventtype).
+The core principle is that the committed source code of a function never contains any explicit versions (no go.mods, pom.xmls ...) and no boilerplate code (e.g. the http server bits). The source code contains a kalf.yaml, which is the *single source of truth* for everything that affects materialization: the runtime reference, the handler interface, and the list of eventtypes (the template configuration).
 
-Authority rule: kalf.yaml is authoritative *because it travels with the code that is actually built* - there is no second copy to disagree with. The operator reads kalf.yaml from the repository and reflects it into the Function CR status (observed runtime, observed eventtype, observed source revision), Flux-style. Changing the runtime or eventtype means editing kalf.yaml and pushing; the platform follows the repo. Per-build and per-deployment overrides (if ever needed) belong to FunctionBuild and FunctionDeployment respectively - never to the Function CR. Everything that must not trigger a rebuild (concrete source binding, delivery options, credentials) lives in the Trigger, outside the repo entirely.
+Authority rule: kalf.yaml is authoritative *because it travels with the code that is actually built* - there is no second copy to disagree with. The operator reads kalf.yaml from the repository and reflects it into the Function CR status (observed runtime, observed interface, observed eventtypes, observed source revision), Flux-style. Changing the runtime, interface or eventtypes means editing kalf.yaml and pushing; the platform follows the repo. Per-build and per-deployment overrides (if ever needed) belong to FunctionBuild and FunctionDeployment respectively - never to the Function CR. Everything that must not trigger a rebuild (concrete source binding, delivery options, credentials) lives in the Trigger, outside the repo entirely.
 
 To build the function, the committed source code is always copied on top of the fresh runtime-materialized tree.
 
@@ -217,6 +233,8 @@ kalf tool could also be used to create the function from scratch:
 ```
 kalf create --runtime acme-go --eventtype com.amazonaws.s3.ObjectCreated foo_processor
 ```
+(`--eventtype` is repeatable, once per handled eventtype; `--interface`
+selects typed/cloudevents/http, defaulting to `typed`.)
 Would create kalf.yaml and a file for your function code in the current working directory.
 
 While
@@ -238,8 +256,10 @@ well-known entry points (and self-describing metadata), built on top of a
 language toolchain image (e.g. `registry.access.redhat.com/hi/go:latest`):
 
 * `/bin/create`  - initialize a new function directory: writes the initial
-  *user-owned* files (`kalf.yaml` and a handler stub from runtime-owned
-  templates). It must refuse to overwrite existing user files, and it
+  *user-owned* files (`kalf.yaml` - recording the runtime, the handler
+  interface and the eventtype list - and one handler stub per eventtype,
+  from runtime-owned templates). It must refuse to overwrite existing
+  user files, and it
   deliberately does NOT materialize - materialization happens at build
   time (or via `kalf materialize`). This is what `kalf create` invokes.
 * `/bin/materialize` - expects an existing function source tree
@@ -485,6 +505,7 @@ The local CLI (`kalf`) stays a thin wrapper around podman:
 
 ```
 kalf create --runtime acme-go --eventtype com.amazonaws.s3.ObjectCreated foo_processor
+              # (--eventtype repeatable, --interface typed|cloudevents|http)
 kalf materialize # podman build --target src of the runtime's
                 # Containerfile + export of /src into the checkout (see
                 # "Local development: the `src` target" above)
@@ -571,7 +592,9 @@ FunctionBuild/foo_processor-8f2ab status:
     sha: abc123...
     kalf:                       # kalf.yaml as observed at build time
       runtime: acme-java
-      eventtype: com.acme.OrderCreated
+      interface: typed
+      eventtypes:
+        - com.acme.OrderCreated
   image: image-registry.openshift-image-registry.svc:5000/foobar/foo_processor@sha256:789...
   inputs:
     base: sha256:abc...
@@ -654,7 +677,8 @@ and its deployments.)
 **`Function`** - the logical function. Its spec is minimal: just the
 repository reference (RepositoryClaim or existing URL). Everything
 materialization-related is read from kalf.yaml in the repo and reflected
-into Function.status (observed runtime, eventtype, source revision) -
+into Function.status (observed runtime, interface, eventtypes, source
+revision) -
 Flux-style, single source of truth.
 
 **`FunctionRequest`** - a one-shot, declarative "create this function for
@@ -670,7 +694,9 @@ metadata:
 spec:
   seed:
     runtime: acme-go
-    eventtype: com.amazonaws.s3.ObjectCreated
+    interface: typed            # default; see handler interfaces above
+    eventtypes:
+      - com.amazonaws.s3.ObjectCreated
 ```
 
 The operator creates the RepositoryClaim, waits for the repository,
@@ -840,21 +866,23 @@ spec:
     maxAttempts: 3
 ```
 
-(There is deliberately no `eventtype` field on the Trigger: which
-eventtypes the function handles is kalf.yaml's business - the wrapper
-dispatches on the event content, as the PoC's `Ce-Type` routing already
-does. The Trigger is purely about *where events come from and how they
-are delivered*.)
+(There is deliberately no `eventtypes` or `interface` field on the
+Trigger: which eventtypes the function handles - and through which
+interface - is kalf.yaml's business - the wrapper dispatches on the event
+content, as the PoC's `Ce-Type` routing already does. The Trigger is
+purely about *where events come from and how they are delivered*.)
 
 Trigger.status records the resolved serving state - the emitted KEDA
 object, native vs adapter mode, the resolved credential and the effective
 delivery policy - the serving-side provenance that mirrors the
 FunctionBuild CR on the build side.
 
-Phase 1 allows one Trigger per function (one function still handles
-multiple *eventtypes* by dispatching inside the wrapper, as the PoC's
-Funqy runtime already does); the CRD shape leaves room for many-to-many
-(shared sources, competing consumers) without a schema break.
+Phase 1 allows one Trigger per function (one function handles multiple
+*eventtypes* by dispatching inside the wrapper - the dispatch machinery
+is already shaped for it: Funqy's multi-`@Funq` classes, the Go
+runtime's type-keyed dispatch table); the CRD shape leaves room for
+many-to-many (shared sources, competing consumers) without a schema
+break.
 
 Adapters
 --------
@@ -885,9 +913,9 @@ Serving machinery: KEDA everywhere
 
 One autoscaling substrate for all modes; Knative is deliberately not used:
 
-* `http` triggers (which covers functions handling the `cloudevents`
-  eventtype, or any eventtype delivered over http): Deployment + KEDA
-  HTTPScaledObject (the KEDA http add-on), scaling to zero.
+* `http` triggers (which covers all handler interfaces - `http`,
+  `cloudevents`, or any named eventtype delivered over http): Deployment
+  + KEDA HTTPScaledObject (the KEDA http add-on), scaling to zero.
 * `sqs`/`kafka` triggers: Deployment + KEDA ScaledObject (the
   `aws-sqs-queue` / `kafka` scalers), scaling to zero on queue depth /
   consumer lag.
