@@ -168,7 +168,7 @@ cmd_refresh() {
     podman cp "$cid:/src/." "$dir/"
     podman rm "$cid" >/dev/null
     podman rmi "$tmpimg" >/dev/null
-    echo "Refreshed scaffold in $dir (see .kalfda/, go.mod, main.go)"
+    echo "Refreshed scaffold in $dir (see .kalfda/ and the generated project files)"
 }
 
 cmd_build() {

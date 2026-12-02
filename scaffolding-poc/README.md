@@ -20,6 +20,20 @@ and Containerfiles — no operator, no CRDs, no cluster.
      `runtimes/acme-go/images/lib_acme/`). The lib team can bump their
      image without touching the scaffold image or any function repo.
 
+   - `runtimes/quarkus-maven/` — the Java equivalent: a Quarkus/Funqy
+     runtime on `ubi9/openjdk-21` (maven included). The function repo
+     contains only `kalf.yaml` + a Funqy class
+     (`src/main/java/function/Function.java`); the scaffold generates the
+     `pom.xml` with the (runtime-pinned) Quarkus platform version.
+   - `runtimes/quarkus-maven-aws/` — a **fragment extension**: composes
+     the quarkus-maven scaffold image (reused unchanged) with
+     `kalfda-aws_lib`, an image shipping only a declarative dependency
+     fragment (`fragment.yaml`, schema `kalfda.io/dependencies/v1`: BOM
+     imports + dependencies). The **base runtime's** `/bin/scaffold`
+     merges all materialized fragments into the generated `pom.xml`
+     (deterministic ordering, dedup by groupId:artifactId, version
+     conflicts are hard errors). Extensions are data; runtimes are code.
+
    The scaffold image's entry points (the runtime contract):
    - `/bin/create` — writes ONLY the git-committable user-owned files
      (`kalf.yaml` + handler stub; the runtime name is passed via
@@ -63,8 +77,10 @@ and Containerfiles — no operator, no CRDs, no cluster.
 
 ```sh
 cd scaffolding-poc
-./kalf build-runtime runtimes/vendor-go   # scaffold image for vendor-go
-./kalf build-runtime runtimes/acme-go     # + kalfda-lib_acme image input
+./kalf build-runtime runtimes/vendor-go         # Go runtimes
+./kalf build-runtime runtimes/acme-go
+./kalf build-runtime runtimes/quarkus-maven     # Java runtimes
+./kalf build-runtime runtimes/quarkus-maven-aws
 
 ./kalf create --runtime acme-go --eventtype com.acme.OrderShipped my-function
                                           # only kalf.yaml + handler.go (git-ready)
@@ -75,7 +91,20 @@ cd scaffolding-poc
 curl -H 'Ce-Type: com.acme.OrderShipped' -d 'hello' localhost:8080/
 # {"result":"audit[com.acme.OrderShipped from test]: HELLO"}
 #          ^^^^^ from the acme managed library (composite runtime)
+
+# Quarkus/Funqy function with the aws fragment extension merged in:
+./kalf refresh functions/s3-processor     # -> pom.xml (funqy + aws BOM/deps)
+./kalf build functions/s3-processor       # maven build (downloads deps)
+./kalf run functions/s3-processor
+
+curl -X POST -d '"a new file in the bucket"' localhost:8080/onObjectCreated
+# "s3 processor got: a new file in the bucket"
 ```
+
+Note: the Java function class lives at
+`src/main/java/function/Function.java` in the function repo (maven source
+layout); like `handler.go` in the Go runtimes, it is the only
+user-maintained source file.
 
 ## The Runtime CRD mapping
 

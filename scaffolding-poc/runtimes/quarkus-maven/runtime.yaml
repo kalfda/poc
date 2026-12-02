@@ -1,0 +1,25 @@
+# The quarkus-maven Runtime "CR": named image inputs + the runtime-owned
+# Containerfile (see kalfda-plan.md, "The extension model").
+name: quarkus-maven
+images:
+  scaffold: localhost/kalfda-runtime-quarkus-maven
+  base: registry.access.redhat.com/ubi9/openjdk-21-runtime:latest
+containerfile: |
+  ARG scaffold
+  ARG base
+
+  # Target "scaffold": the fully-scaffolded source tree at /src (what
+  # kalf refresh builds and exports; identical stages to the cluster build).
+  FROM ${scaffold} AS scaffold
+  COPY . /src/
+  RUN /bin/scaffold /src
+
+  FROM ${scaffold} AS build
+  COPY --from=scaffold /src /src
+  RUN /bin/build /src
+
+  FROM ${base}
+  COPY --from=build /src/target/quarkus-app /app
+  EXPOSE 8080
+  USER 185
+  ENTRYPOINT ["java", "-jar", "/app/quarkus-run.jar"]
