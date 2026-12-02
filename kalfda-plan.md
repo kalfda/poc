@@ -856,7 +856,8 @@ metadata:
 spec:
   functionRef: foo_processor
   buildRef: foo_processor-8f2ab     # explicit promotion (by digest)
-  # or: buildSelector: { branch: main, latest: true }  # roll forward on green
+  # or: buildSelector: { branch: main, latest: true }  # dev/test convenience
+                                    # (floating - semantics below)
   minScale: 0
   # resource overrides, ...
 ```
@@ -869,6 +870,39 @@ Blue-green/canary is later expressible as two FunctionDeployments of one
 Function with different buildRefs plus a traffic split. It also separates
 "what runs" (FunctionDeployment: KEDA objects, the Trigger's wiring
 target, replica policy) from "what was built" (FunctionBuild).
+
+The two selector styles have deliberately different standing:
+
+* `buildRef` is the *promotion mechanism* - an immutable reference to one
+  FunctionBuild (and thereby an image digest) - and the pattern every
+  environment that matters should use. It is what makes the
+  cross-environment immutability story above real.
+* `buildSelector: { branch: main, latest: true }` is a *convenience
+  default for dev/test*: a floating reference that auto-rolls to the
+  latest **successful** build of the branch. It is the one floating
+  reference in the system - the build plane eliminates them everywhere
+  else - so its semantics are pinned down explicitly:
+
+  - it only ever selects the latest build in `Succeeded` state; a failed
+    or in-progress build never rolls;
+  - the resolved FunctionBuild and its image digest are recorded in
+    `FunctionDeployment.status` (with a condition noting each
+    roll-forward), so "what is running" is always readable from the CR,
+    not reconstructed from history;
+  - it can be frozen (`kalfda.org/freeze=true` annotation, or
+    `latest: false`) without deleting the deployment - freezing is the
+    rollback path for selector-based deployments, and the thing to do
+    during incident triage so a newly-green build cannot move the
+    workload mid-investigation;
+  - the roll-forward decision is made by comparing the *recorded* last
+    build in status against the current latest - never by re-resolving
+    "latest" twice within one reconcile.
+
+Note the trap the status record closes: with `latest: true`, "staging
+was green on Tuesday" does not by itself mean prod will run what staging
+ran - the reference re-resolves as new builds land. Staging-to-prod
+promotion of the *same* artifact requires `buildRef`; the selector is
+for environments where "recent and green" is good enough.
 
 Per-build overrides (e.g. a pinned runtime input for testing) belong to
 FunctionBuild; per-deployment overrides (resources, minScale) belong to
