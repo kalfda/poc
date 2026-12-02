@@ -142,9 +142,6 @@ spec:
   repository:
     repositoryClaimRef:
       name: foo_processor
-  seed:                          # one-shot: only used to initialize an
-    runtime: acme-go             # empty repository; afterwards kalf.yaml
-    eventtype: com.amazonaws.s3.ObjectCreated   # in the repo is authoritative
 ---
 apiVersion: kalfda.org/v1alpha1
 kind: Trigger
@@ -176,11 +173,15 @@ A Function CR can also be created with an existing git repository
 ``` 
 
 Note what the Function spec does *not* contain: no runtime, no eventtype,
-no template configuration. That lives in kalf.yaml, in the repository -
-see the authority rule below. (The optional `seed` block is a one-shot:
-the operator uses it to invoke `/bin/create` against an empty repository
-and then never looks at it again - the seeded kalf.yaml is authoritative
-from that point on. `kalf create` is the local equivalent.)
+no template configuration, not even a create-time "seed". That lives in
+kalf.yaml, in the repository - see the authority rule below. There are
+two ways a new function comes into existence:
+
+* the local flow: `kalf create` writes kalf.yaml + handler stub, the user
+  pushes to a (claimed) repository, and a Function CR pointing at the
+  repository is applied (as above);
+* the console/one-click flow: a `FunctionRequest` CR (see "Function
+  lifecycle") does all of it server-side.
 
 The materialization and building process:
 
@@ -633,12 +634,35 @@ which forced a "kalf.yaml vs Function CR - who wins?" rule. The fix was
 to stop using one CRD for three jobs: the logical function, its builds,
 and its deployments.)
 
-**`Function`** - the logical function. Its spec is minimal: the repository
-reference (RepositoryClaim or existing URL) and, optionally, a one-shot
-`seed` block (runtime + eventtype) used only to initialize an empty
-repository via `/bin/create`. Everything materialization-related is read
-from kalf.yaml in the repo and reflected into Function.status (observed
-runtime, eventtype, source revision) - Flux-style, single source of truth.
+**`Function`** - the logical function. Its spec is minimal: just the
+repository reference (RepositoryClaim or existing URL). Everything
+materialization-related is read from kalf.yaml in the repo and reflected
+into Function.status (observed runtime, eventtype, source revision) -
+Flux-style, single source of truth.
+
+**`FunctionRequest`** - a one-shot, declarative "create this function for
+me" request, for flows that have no local checkout (a console plugin's
+"create function" button, or `kalf create --remote`):
+
+```
+apiVersion: kalfda.org/v1alpha1
+kind: FunctionRequest
+metadata:
+  name: foo_processor
+  namespace: foobar
+spec:
+  seed:
+    runtime: acme-go
+    eventtype: com.amazonaws.s3.ObjectCreated
+```
+
+The operator creates the RepositoryClaim, waits for the repository,
+seeds it by invoking the runtime's `/bin/create`, and creates the
+Function pointing at the claim; status reports the created Function and
+the clone URL. After completion the request is an inert record (deleting
+it deletes nothing) - the same request/realization split as
+RepositoryClaim -> Repository, one level up. The local flow never touches
+it: `kalf create` + push + apply a Function works exactly as before.
 
 **`FunctionBuild`** - an immutable record of one build. Created by the
 operator (on push, runtime-input change, manual rebuild annotation) or,
