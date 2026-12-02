@@ -652,7 +652,8 @@ FunctionBuild/foo_processor-8f2ab status:
 ```
 
 * Reconcile rule: **rebuild iff `Runtime.status.resolvedImages` differs
-  from the inputs of the Function's latest build on that source revision**
+  from the inputs of the Function's latest successful build on that
+  source revision**
   (or the source revision changed). This is the CVE/mass-rebuild story:
   when any single input image of a runtime is updated (e.g. the
   `lib_messaging` team ships a patched dependency set, or a new OpenJDK
@@ -660,6 +661,58 @@ FunctionBuild/foo_processor-8f2ab status:
   as outdated and a new FunctionBuild is created. During such mass
   rebuilds, Functions surface a `BuildOutdated` condition so users can see
   *why* their function is being rebuilt.
+* Failed builds never roll the implicit FunctionDeployment: it stays on
+  the Function's latest *successful* build. When a new runtime input
+  breaks functions (template drift, schema skew, behavioral
+  incompatibility), the failure signal is a distinct `BuildFailing`
+  condition on the Function - *outdated* means healthy-but-stale,
+  *failing* means the new inputs broke the rebuild - so operators can
+  tell a mass rebuild in progress from a mass breakage at a glance.
+
+Bad inputs: rollback and blast-radius control
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A poisoned runtime input (bad base image, broken managed library) is the
+scariest operation in the system, so the recovery paths are explicit:
+
+* **Digest pinning in the Runtime CR is the rollback mechanism.** The
+  resolver's only job is tag-to-digest resolution; a spec input referenced
+  *by digest* passes straight through into `status.resolvedImages`. Pin
+  the poisoned input back to its last good digest:
+
+```
+# find the last good input set - it is in the FunctionBuilds
+oc get functionbuilds -l kalfda.org/function=foo_processor \
+   -o jsonpath='{range .items[*]}{.status.inputs}{"\n"}{end}'
+
+# pin the poisoned input back
+oc patch runtime acme-go --type merge -p '{"spec":{"inputs":[{"name":"lib_messaging","ref":"registry.acme.example/lib-messaging@sha256:def..."}]}}'
+```
+
+  Every function whose latest successful build used exactly that digest
+  is instantly *current* - zero rebuilds, deployment untouched,
+  `BuildOutdated` clears. Functions that already rebuilt on the bad digest
+  get rebuilt *back* (correct, but a second mass rebuild - the same
+  pacing/batching applies). No special "rollback mode" exists anywhere:
+  the reconcile rule is declarative, so reverting is just setting the
+  desired state back.
+* **Input history is recorded.** The resolver keeps the last N resolved
+  input sets in the Runtime CR status, so "the last good digest" is a
+  lookup, not archaeology (the FunctionBuild provenance is the fallback).
+* **Rebuild pause.** A `spec.rebuildPolicy: paused` on the Runtime halts
+  the fan-out while triaging - otherwise an un-pinned, still-bad input
+  keeps re-poisoning the fleet on every resolve.
+* **Per-function escape hatch (bridging only).** A FunctionBuild can pin
+  input overrides (see its spec) for a function that cannot tolerate the
+  new inputs yet. The Function honestly stays `BuildOutdated` - this
+  fights the platform's grain and is a bridge, not a policy.
+* **Proactive guidance for runtime owners: ship versions as new Runtime
+  CRs (or new tags), never mutate a shared runtime's inputs in place.**
+  `acme-go:2.1` stays frozen; a patched runtime is a new version, and
+  functions migrate via kalf.yaml at their own pace - the digest rule
+  already isolates them, and rollback becomes a GitOps-level revert of
+  the Runtime CR change. Pinning is the reactive path; this is the
+  preventive one.
 * The FunctionDeployment references the built image by *digest*, so the
   FunctionBuild CR doubles as a provenance record: one can always tell
   which exact input images a running function was built from.
@@ -1046,7 +1099,9 @@ Phased rollout
 Function status conditions (inventory)
 --------------------------------------
 
-`BuildOutdated` (input digests stale), `SourceUnauthorized` (credential
+`BuildOutdated` (input digests stale), `BuildFailing` (rebuild against
+current runtime inputs is failing - see "Bad inputs" above),
+`SourceUnauthorized` (credential
 does not permit the source), plus Trigger-status conditions for delivery
 health. (Observed kalf.yaml config is reflected in Function status, not
 as a condition - there is nothing to drift against.) Keep this list
