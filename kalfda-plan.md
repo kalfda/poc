@@ -73,7 +73,7 @@ Shows various versions of a vendor-provided runtimes, and a custom enterprise pr
 $ oc get eventtypes.kalfda.org
 TYPE                            COMMON TRIGGERS
 http                            http
-cloudevents                     http
+cloudevents                     any
 com.amazonaws.s3.ObjectCreated  sqs
 com.amazonaws.s3.ObjectDeleted  sqs
 ...
@@ -97,15 +97,23 @@ kind.
 
 TriggerKind (also cluster-scoped) describes the *delivery contract*: how
 events of any eventtype are carried to a function (see "Serving and event
-delivery" below). Note that "http" is a trigger kind, not an eventtype,
-and "cloudevents" is an envelope convention that eventtypes may opt into
-(delivered as a CloudEvent with `type:` set to the eventtype name) - which
-is exactly how the PoC's dispatch works (`Ce-Type` header routing).
+delivery" below). Note that "http" appears on both sides because the name
+is overloaded, and the two roles are orthogonal: as a *trigger kind* it is
+a transport (how events arrive); as an *eventtype* it is a payload
+contract - "my handler wants the raw HTTP exchange"
+(`Response foo(Request)`), which is only meaningful with the http trigger
+kind. `cloudevents` as an eventtype means "my handler wants a generic
+CloudEvent in, CloudEvent out" (`CloudEvent foo(CloudEvent)`) - and since
+the CloudEvents envelope is transport-neutral, that eventtype works over
+*any* trigger kind. Non-generic eventtypes may opt into the cloudevents
+envelope (delivered with `type:` set to the eventtype name) - which is
+exactly how the PoC's dispatch works (`Ce-Type` header routing).
 
 Which runtimes can *parse* which eventtypes is a per-runtime support matrix
 declared in the Runtime CR (see below). If a runtime does not support an
-eventtype, the generic `http` eventtype (raw request passed to the
-function) or `cloudevents` may be usable instead.
+eventtype, the generic fallbacks are the `http` eventtype (raw request
+passed to the function) or `cloudevents` (generic CloudEvent passed to
+the function).
 
 The Runtime CR specifies the image (or images), and the instructions (Containerfile?) required to materialize and build a function. Usually it will be a single image, but can be multiple, e.g.
 
@@ -113,7 +121,12 @@ Using registry.access.redhat.com/hi/go:latest for building the go sources, some 
 
 A custom runtime may extend the process to also add custom source modules, libraries or binaries.
 
-Here, the vendor provides the http and cloudevents in the core "vendor-go" runtime, and the AWS extensions in a "vendor-go-aws" runtime (there may perhaps be a mechanism for runtimes to "extend" another runtime (inheriting their images, and just hooking up an additional image containing additional sources and extending the original materialization logic)
+Here, the vendor provides the `http` and `cloudevents` eventtypes in the
+core "vendor-go" runtime, and the AWS event-type templates and glue in a
+"vendor-go-aws" runtime (there may perhaps be a mechanism for runtimes to
+"extend" another runtime (inheriting their images, and just hooking up an
+additional image containing additional sources and extending the original
+materialization logic)
 
 The company also maintains its own extension image "acme-go", providing the acme event-type templates and glue and perhaps includes additional libraries (e.g. which perhaps provides APIs to some internal acme services), which is built on top of vendor-go-aws (and thus also supports everything that the base runtime supports.
 
@@ -218,7 +231,7 @@ How the materialization and building really works
 (The core of this has been validated as a proof-of-concept using only local
 podman and Containerfiles - see materialization-poc/ in this repository. It 
 needs no operator, no CRDs and no cluster, and the design below maps 1:1
-onto what the Runtime and Function CRs would eventually carry.)
+onto what the Runtime and FunctionBuild CRs would eventually carry.)
 
 A runtime's *toolkit image* is an image with a small contract: a set of
 well-known entry points (and self-describing metadata), built on top of a
@@ -462,7 +475,7 @@ With that, local development needs no separate code path:
   runtime name, passed explicitly since composite runtimes share a
   toolkit image - and a handler stub. It deliberately does NOT materialize:
   this is exactly the file set the operator pushes to a newly provisioned
-  git repository when a Function CR (with a RepositoryClaim) is created -
+  git repository when seeding it via a `FunctionRequest` -
   nothing generated is ever committed, the tree is always re-materialized
   afterwards (via `kalf materialize` or a build).
 * `kalf build` = a full build of the same Containerfile (default/final
@@ -495,7 +508,7 @@ Tekton resources directly.
 
 The operator ships one cluster-installed Pipeline and its Tasks
 (`git-clone`, a buildah task building the runtime's Containerfile, a push
-task). For each build of a Function, the operator emits a PipelineRun.
+task). For each FunctionBuild, the operator emits a PipelineRun.
 Since the Containerfile lives in the Runtime CR (not in the function's
 git repository), the operator renders it and writes it into the shared
 build workspace as an explicit step of the PipelineRun; the buildah task
@@ -511,10 +524,13 @@ then builds it with one `--build-arg` per named image input. Per run:
   locally (byte-identical materialization/build logic, one `ARG` per named
   image input).
 * The push step pushes to the configured registry (see below) with an
-  immutable tag (e.g. `:<git-sha>` or `:<pipeline-run-name>`) plus a
-  floating tag, and reports the resulting image digest as a Tekton result.
+  immutable tag (e.g. `:<git-sha>` or `:<pipeline-run-name>`); there is no
+  floating tag - FunctionDeployments reference builds by digest, and old
+  tags are reclaimed by FunctionBuild garbage collection (see "Function
+  lifecycle"). The push step reports the resulting image digest as a
+  Tekton result.
 * The operator watches the PipelineRun and copies the results into the
-  Function CR status. Users get logs and status for free via
+  FunctionBuild CR status. Users get logs and status for free via
   `oc get pipelinerun -l kalfda.org/function=...`.
 * Dependency caches (go module cache, maven `~/.m2`, ...) are shared via
   Tekton workspaces backed by PVCs, so repeated builds are fast.
@@ -586,10 +602,11 @@ Build triggers
 ~~~~~~~~~~~~~~
 
 * Git push: the in-cluster git server (see git-poc) sends a webhook to a
-  Tekton EventListener, creating a PipelineRun for the affected Function.
+  Tekton EventListener, creating a FunctionBuild (and its PipelineRun) for
+  the affected Function.
 * Runtime input change: detected by the resolver controller via the
-  digest comparison above; the operator fans out new PipelineRuns for all
-  Functions whose inputs are stale. (This borrows the idea of OpenShift
+  digest comparison above; the operator fans out new FunctionBuilds for
+  all Functions whose inputs are stale. (This borrows the idea of OpenShift
   ImageStream triggers, but implemented as explicit, observable
   PipelineRuns.)
 * Manual: `oc annotate function/foo_processor kalfda.org/rebuild=true`
@@ -789,7 +806,7 @@ spec:
   delivery:
     semantics: at-least-once
     defaultRetry: { maxAttempts: 5, backoff: 30s }
-    dlq: platform-provisioned
+    dlq: <function>-dlq        # naming convention; admin-provisioned for now
   credentialKinds: [aws-irsa]
 ```
 
@@ -868,8 +885,9 @@ Serving machinery: KEDA everywhere
 
 One autoscaling substrate for all modes; Knative is deliberately not used:
 
-* `http`/`cloudevents` triggers: Deployment + KEDA HTTPScaledObject (the
-  KEDA http add-on), scaling to zero.
+* `http` triggers (which covers functions handling the `cloudevents`
+  eventtype, or any eventtype delivered over http): Deployment + KEDA
+  HTTPScaledObject (the KEDA http add-on), scaling to zero.
 * `sqs`/`kafka` triggers: Deployment + KEDA ScaledObject (the
   `aws-sqs-queue` / `kafka` scalers), scaling to zero on queue depth /
   consumer lag.
@@ -897,9 +915,10 @@ Delivery semantics: retry and DLQ
 Trigger-level overrides are expressed in semantic terms (`maxAttempts`,
 `dlq: true`) - not transport terms - so the same override means the same
 thing on SQS and Kafka; the operator projects it onto the right mechanism
-for the transport. DLQs are platform-provisioned by convention (e.g.
-`<function>-dlq`) rather than user-specified, so cleanup and monitoring
-are uniform.
+for the transport. DLQs follow a platform convention (`<function>-dlq`)
+so cleanup and monitoring are uniform; like sources, they are bind-only
+for now - created by the admin tooling (via the same Credential/seam),
+with platform provisioning a possible later exception to bind-only.
 
 Sources are *bind-only* in phase 1: the platform never creates queues or
 topics, it only binds functions to existing ones (the Credential CR below
