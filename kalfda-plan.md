@@ -150,7 +150,9 @@ materialize typed handlers for), `interfaces` (which handler interfaces
 it implements: `typed`, `cloudevents`, `http`), and `triggers` (which
 delivery modes it implements *natively* - e.g. `sqs: native` vs
 `kafka: adapter` - a "native" claim being a passed conformance-suite
-version, see "Adapters" and "The mode conformance suite" below). A runtime can be great at parsing S3 events without implementing
+version, see "Adapters" and "The mode conformance suite" below); plus
+the kalf.yaml schema versions it understands (see the authority rule).
+A runtime can be great at parsing S3 events without implementing
 any SQS consumer glue - the adapter fills that gap.
 
 ```
@@ -219,6 +221,23 @@ The core principle is that the committed source code of a function never contain
 
 Authority rule: kalf.yaml is authoritative *because it travels with the code that is actually built* - there is no second copy to disagree with. The operator reads kalf.yaml from the repository and reflects it into the Function CR status (observed runtime, observed interface, observed eventtypes, observed source revision), Flux-style. Changing the runtime, interface or eventtypes means editing kalf.yaml and pushing; the platform follows the repo. Per-build and per-deployment overrides (if ever needed) belong to FunctionBuild and FunctionDeployment respectively - never to the Function CR. Everything that must not trigger a rebuild (concrete source binding, delivery options, credentials) lives in the Trigger, outside the repo entirely.
 
+kalf.yaml is parsed by three consumers that version independently of each
+other - the operator, the runtime's `/bin/materialize`, and the `kalf`
+CLI - so the file carries an `apiVersion` (e.g.
+`kalfda.org/function/v1alpha1`), written by `/bin/create`, with skew
+handling following the established pattern (the fragment schema): every
+consumer validates the declared version against what it supports and
+hard-fails on a *newer* version it does not understand ("this function
+requires tooling that understands function/v1beta1") - never best-effort
+parsing of a schema it half-knows. Unknown fields within a *supported*
+version are ignored (additive evolution must not break old consumers). A
+runtime declares which kalf.yaml schema versions it supports, alongside
+its other support lists (see the toolkit contract below); an old runtime
+composed with a function declaring a newer schema is a visible
+`BuildFailing`-style error, not a silent mis-materialization. (Same
+reasoning as the CRDs' own `apiVersion` - the most authoritative file in
+the system should not be the only artifact without one.)
+
 To build the function, the committed source code is always copied on top of the fresh runtime-materialized tree.
 
 To develop the functions locally, a CLI tool `kalf` can be used to materialize the tree locally on a checked-out function source (using the kalf.yaml to know which runtime and template config to use)
@@ -257,10 +276,10 @@ well-known entry points (and self-describing metadata), built on top of a
 language toolchain image (e.g. `registry.access.redhat.com/hi/go:latest`):
 
 * `/bin/create`  - initialize a new function directory: writes the initial
-  *user-owned* files (`kalf.yaml` - recording the runtime, the handler
-  interface and the eventtype list - and one handler stub per eventtype,
-  from runtime-owned templates). It must refuse to overwrite existing
-  user files, and it
+  *user-owned* files (`kalf.yaml` - recording its `apiVersion`, the
+  runtime, the handler interface and the eventtype list - and one handler
+  stub per eventtype, from runtime-owned templates). It must refuse to
+  overwrite existing user files, and it
   deliberately does NOT materialize - materialization happens at build
   time (or via `kalf materialize`). This is what `kalf create` invokes.
 * `/bin/materialize` - expects an existing function source tree
@@ -810,7 +829,8 @@ it: `kalf create` + push + apply a Function works exactly as before.
 
 **`FunctionBuild`** - an immutable record of one build. Created by the
 operator (on push, runtime-input change, manual rebuild annotation) or,
-later, directly by users/CI for candidate builds:
+directly by users/CI for candidate builds. The spec is a disjunction of
+two flavors:
 
 ```
 apiVersion: kalfda.org/v1alpha1
@@ -821,20 +841,35 @@ metadata:
 spec:
   functionRef: foo_processor
   source:
-    ref: main                  # branch / PR / tag; resolved at build time
+    ref: main                  # managed build: branch / PR / tag;
+                               # resolved at build time
   # runtime inputs default to the function's (kalf.yaml-declared) runtime;
   # optionally pinned/overridden here for candidate testing
+  ---
+  # imported build (image built elsewhere - see "Multi-cluster builds
+  # and promotion" below): a manifest-only record; no PipelineRun
+  image: registry.prod.example/foobar/foo_processor@sha256:789...
+  # optional provenance, supplied by the promotion pipeline (best-effort,
+  # not operator-guaranteed):
+  provenance:
+    sourceRevision: abc123...
+    inputs: { base: sha256:abc..., toolkit: sha256:111... }
 ```
 
-Its status carries the full provenance (source revision, observed kalf.yaml,
+For a managed build, the operator emits the PipelineRun and its status
+carries the full provenance (source revision, observed kalf.yaml,
 resolved input digests, resulting image digest, PipelineRun reference).
-This is where CI/CD lands naturally:
+For an imported build, the operator's job reduces to verifying
+pullability (digest resolution, optionally a verification Task) and
+reflecting it into status. This is where CI/CD lands naturally:
 
 * **Branch/PR builds**: a FunctionBuild with `source.ref: feature-x` - no
   deployment implied, image tagged immutably per build.
 * **Runtime-input rebuilds**: the operator fans out new FunctionBuilds for
   every function whose latest build has stale inputs (see the rebuild
   rule above).
+* **Cross-cluster promotion**: an imported FunctionBuild with a pinned
+  `image:` digest - see below.
 * **Build history**: `oc get functionbuilds -l kalfda.org/function=...`.
 
 **Registry garbage collection** is managed through FunctionBuild
@@ -843,7 +878,53 @@ tag) according to policy - keep last N succeeded, keep last M days,
 always retain builds referenced by a FunctionDeployment. Deletion never
 GC's a build that is currently deployed (reference check under the
 finalizer), so today's unbounded `:<git-sha>` tag accumulation becomes a
-managed, auditable resource.
+managed, auditable resource. The mechanics deserve precision, because
+tags and digests are different registry objects:
+
+* The finalizer deletes **tags and the FunctionBuild CR only - never
+  manifests** - deliberately: digests may be aliased across builds
+  (retried PipelineRuns, reproducible builds) and deleting a manifest
+  breaks every reference to it. Manifest/blob reclamation is the
+  registry's own unreferenced-GC mechanism, which is safe precisely
+  because digests referenced by live FunctionDeployments remain
+  referenced.
+* The reference check scans **all FunctionDeployments cluster-wide by
+  the recorded image digest** (not buildRef name, not namespace-local)
+  and treats a scaled-to-zero deployment as deployed - a pruned image
+  under a zero-scale deployment is a delayed outage that surfaces as a
+cold-start pull failure.
+* Digest references may outlive FunctionBuild CRs (a deployment whose
+  build record aged out); `FunctionDeployment.status` digest records
+  are the authoritative "is this image still needed" source.
+
+**Multi-cluster builds and promotion.** Builds and deployments need not
+live on the same cluster: an enterprise topology may use a dedicated
+build cluster, a stage cluster and a prod cluster - sharing one
+registry, or not, with promotion pipelines that may copy images between
+registries. The FunctionBuild CR is the seam this hangs on (same CRD,
+two flavors - managed and imported, see above). Two registry topologies,
+with different rules:
+
+* **Shared registry across clusters**: digest references work unchanged,
+  but a build cluster's GC cannot see other clusters'
+  FunctionDeployments. Retention policy on the build cluster must
+  therefore assume invisible external consumers (conservative
+  keep-windows), or builds must be flagged as externally referenced by
+  the promotion pipeline.
+* **Copy-on-promote (the robust pattern)**: the promotion pipeline copies
+  the image into the destination cluster's registry and creates an
+  imported FunctionBuild referencing the *local* digest. Each cluster's
+  GC is then self-contained - the digest prod depends on lives in prod's
+  registry, protected by prod's own reference checks. A straight OCI
+copy preserves the manifest digest, so "the same immutable artifact"
+  stays literally true; retagging or schema-converting mirrors change
+  the digest and are forbidden (or must be recorded as a distinct
+  artifact).
+
+Imported builds are also where full attestation (signatures, SBOMs)
+becomes necessary rather than nice-to-have - "trust me, this digest is
+good" is all the destination cluster has. That stays future work; the
+CR shape does not block on it.
 
 **`FunctionDeployment`** - the running workload:
 
@@ -866,6 +947,9 @@ This is what makes promotion real: the *same* FunctionBuild digest can be
 deployed to a staging namespace, soak-tested, then promoted to production
 by creating/updating a FunctionDeployment there - the same immutable
 artifact crosses environments, no rebuild, no inter-environment drift.
+The same holds across clusters (build cluster -> stage cluster -> prod
+cluster): the destination cluster records an imported FunctionBuild
+pointing at the digest (see "Multi-cluster builds and promotion").
 Blue-green/canary is later expressible as two FunctionDeployments of one
 Function with different buildRefs plus a traffic split. It also separates
 "what runs" (FunctionDeployment: KEDA objects, the Trigger's wiring
