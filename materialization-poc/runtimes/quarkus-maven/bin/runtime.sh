@@ -48,7 +48,6 @@ do_create() {
     render_file "$RUNTIME_DIR/Function.java.tpl" \
         "EVENTTYPE=$eventtype" "METHOD=$method" > "$dir/src/main/java/function/Function.java"
     {
-        echo "language: java"
         echo "runtime: $runtime"
         echo "eventtype: $eventtype"
     } > "$dir/kalf.yaml"
@@ -62,7 +61,7 @@ do_create() {
 # --- fragment merge: THE core of the extension model ----------------------
 # Extension images ship declarative fragments (never scripts). Each input
 # image materialized into <src>/.kalfda/managed/<name>/ may carry a
-# fragment.yaml (schema kalfda.io/dependencies/v1):
+# fragment.yaml (schema kalfda.org/dependencies/v1alpha1):
 #
 #   boms:          # -> merged into <dependencyManagement> (pom imports)
 #     - g:a:v

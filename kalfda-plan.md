@@ -10,7 +10,7 @@ You want to create a simple micro-service that processes some events (e.g. proce
 Building such a service on k8s means dealing with:
 * managing the base image (rebuild the app when a new base image version is available, fixing some system library or the core language CVEs (golang system libs updates, Java JDK fixes, ...)
 * managing the framework dependencies (update go.mod / yarn / pom.xml / ...) when a CVE in those comes.
-* when asking an agent to implement a micro-service, without any additional guardrails, it would choose it's own frameworks and use libraries that would get the job done, but potentially introduce additional 3rd party dependencies.
+* when asking an agent to implement a micro-service, without any additional guardrails, it would choose its own frameworks and use libraries that would get the job done, but potentially introduce additional 3rd party dependencies.
 
 If we'd want to let developers manage these services in individual git repos, managing hundreds/thousands of such services means thousands of PRs to update dependencies for any new update.
 
@@ -22,7 +22,7 @@ Lots of the micro-services don't have to be running all the time, so ideally the
 
 Events Driven Architecture
 --------------------------
-When creating a service whose purpose is to process some kind of events, developers have to care about setting up connections to external systems, configuring credentials andwriting the boilerplate of parsing the event formats.
+When creating a service whose purpose is to process some kind of events, developers have to care about setting up connections to external systems, configuring credentials and writing the boilerplate of parsing the event formats.
 
 The vision
 ==========
@@ -32,18 +32,18 @@ A system will provide connections to external systems and event sources, managin
 
 A registry of available frameworks or event source types will be managed on the openshift cluster via CRDs. 
 
-(out of scope: A discovery service for event sources, (e.g. actually listing specific SQS queues, kafka topics that are available for the user's functions. Some management tools that allows admins to assign permissions (e.g. manage  IAM Roles for Service Accounts (SQS IAM Policies and Roles with an OIDC Trust Policies and creating the k8s service account) for AWS , or manage apache strimzi KafkaTopics and users/rolesfor in-cluster Kafka)
+(out of scope: A discovery service for event sources, (e.g. actually listing specific SQS queues, kafka topics that are available for the user's functions. Some management tools that allows admins to assign permissions (e.g. manage  IAM Roles for Service Accounts (SQS IAM Policies and Roles with OIDC Trust Policies and creating the k8s service account) for AWS, or manage apache strimzi KafkaTopics and users/roles for in-cluster Kafka)
 
 
 Scenario:
 
-Developer want to implement a function (running on an in-house openshift cluster) that processes files stored in an AWS s3 bucket (using an SQS queue)
+A developer wants to implement a function (running on an in-house openshift cluster) that processes files stored in an AWS s3 bucket (using an SQS queue)
 
 (we'll assume that the user has ~/.kube/config towards an openshift cluster, context set on their namespace, and their namespace has an "sqs-consumer" serviceaccount that is configured with IRSA)
 
 
 
-First let's check what function runtimes are avaliable on the cluster
+First let's check what function runtimes are available on the cluster
 ```
 $ oc get runtimes.kalfda.org
 RUNTIME             LANGUAGE
@@ -74,34 +74,33 @@ com.acme.OrderShipped           acme-go
 
 Available Event types depend on the language runtime (the language "runtime" or an extension has to provides the event type parsing/conversion. If the actual type is not available, it may be possible to use a generic "http" type (where the http request is passed on to the function, or a "cloudevent", where a generic cloudevent is passed on to the function).
 
-The Runtime CRD specifies the image (or images), and the instructions (Containerfile?) required to materialize and build a function. Usually it will be a single image, but can be multiple, e.g.
+The Runtime CR specifies the image (or images), and the instructions (Containerfile?) required to materialize and build a function. Usually it will be a single image, but can be multiple, e.g.
 
-Using registry.access.redhat.com/hi/go:latest for building the go sources, some vendor.com/kalfda-go-runtime image that contains the materialization logic (perhaps in source for, relaying on the registry.access.redhat.com/hi/go:latest to build it), and then then a registry.access.redhat.com/hi/core-runtime:latest to use as the final runtime image (into which a built binary is copied)
+Using registry.access.redhat.com/hi/go:latest for building the go sources, some vendor.com/kalfda-go-runtime image that contains the materialization logic (perhaps in source form, relying on the registry.access.redhat.com/hi/go:latest to build it), and then a registry.access.redhat.com/hi/core-runtime:latest to use as the final runtime image (into which a built binary is copied)
 
 A custom runtime may extend the process to also add custom source modules, libraries or binaries.
 
-Here, the vendor provids the http and cloudevents in the core "vendor-go" runtime, and the AWS extensions in a "vendor-go-aws" runtime (there may pehraps be a mechanism for runtimes to "extend" another runtime (inheriting their images, and just hooking up an additional image containing additional sources and extending the original materialization logic)
+Here, the vendor provides the http and cloudevents in the core "vendor-go" runtime, and the AWS extensions in a "vendor-go-aws" runtime (there may perhaps be a mechanism for runtimes to "extend" another runtime (inheriting their images, and just hooking up an additional image containing additional sources and extending the original materialization logic)
 
-The company also maintains its own extension image "acme-go", providing the acme event-type templates and glue and perhaps includes additional libraries (e.g. which perhaps provides APIs to some internal acme services), which is built on top of vendor-go-aws (and thus also supports everyting that the base runtime supports.
+The company also maintains its own extension image "acme-go", providing the acme event-type templates and glue and perhaps includes additional libraries (e.g. which perhaps provides APIs to some internal acme services), which is built on top of vendor-go-aws (and thus also supports everything that the base runtime supports.
 
 The cluster-scoped EventTypes CRs may be configured to not list e.g. acme-go for "http" type for whatever reason, or list both the upstream vendor and the company-internal in a specific order (so that the first one would be used by default)
 
 ```
 oc apply -f <<EOF
 ---
-apiVersion: git.kalfda.org
+apiVersion: git.kalfda.org/v1alpha1
 kind: RepositoryClaim
 metadata:
   name: foo_processor
   namespace: foobar
 ---
-apiVersion: kalfda.org
+apiVersion: kalfda.org/v1alpha1
 kind: Function
 metadata:
   name: foo_processor
   namespace: foobar
 spec:
-  language: go
   runtime: acme-go
   template:
     eventtype: com.amazonaws.s3.ObjectCreated
@@ -127,9 +126,9 @@ The `template` field customizes the function generation (by passing the specifie
 
 The materialization and building process:
 
-The core principle is that the comitted source code of a function never contains any explicit versions (no go.mods, pom.xmls ...) and no boilerplate code (e.g. the http server bits). The source coude may contain a kalf.yaml, with the same information as on the Function CRD (language/runtime/template config)
+The core principle is that the committed source code of a function never contains any explicit versions (no go.mods, pom.xmls ...) and no boilerplate code (e.g. the http server bits). The source code may contain a kalf.yaml, with the same information as on the Function CR (runtime/template config)
 
-To build the function, the comitted source code is always copied on top of the fresh runtime-materialized tree.
+To build the function, the committed source code is always copied on top of the fresh runtime-materialized tree.
 
 To develop the functions locally, a CLI tool `kalf` can be used to materialize the tree locally on a checked-out function source (using the kalf.yaml to know which runtime and template config to use)
 
@@ -137,8 +136,8 @@ To develop the functions locally, a CLI tool `kalf` can be used to materialize t
 ```
 kalf materialize
 ```
-would use the current kubeconfig's to fetch and cache the runtime CR
-(to allow offline-usage, the kalf tool may use a local repository of the runtimes configurations. It should be able to do the materialization itself (by invoking the process as described by the Runtime , using its container images)
+would use the current kubeconfig to fetch and cache the runtime CR
+(to allow offline-usage, the kalf tool may use a local repository of the runtimes configurations. It should be able to do the materialization itself (by invoking the process as described by the Runtime, using its container images)
 
 kalf tool could also be used to create the function from scratch:
 ```
@@ -160,9 +159,9 @@ podman and Containerfiles - see materialization-poc/ in this repository. It
 needs no operator, no CRDs and no cluster, and the design below maps 1:1
 onto what the Runtime and Function CRs would eventually carry.)
 
-A Runtime is an image with a small contract: a set of well-known entry
-points (and self-describing metadata), built on top of a language toolchain
-image (e.g. `registry.access.redhat.com/hi/go:latest`):
+A runtime's *toolkit image* is an image with a small contract: a set of
+well-known entry points (and self-describing metadata), built on top of a
+language toolchain image (e.g. `registry.access.redhat.com/hi/go:latest`):
 
 * `/bin/create`  - initialize a new function directory: writes the initial
   *user-owned* files (`kalf.yaml` and a handler stub from runtime-owned
@@ -255,7 +254,10 @@ COPY --from=src /src /src
 RUN /bin/build /src
 
 FROM ${base}
-COPY --from=build /src/bin/function /bin/function
+COPY --from=build /src/target/quarkus-app /app
+EXPOSE 8080
+USER 185
+ENTRYPOINT ["java", "-jar", "/app/quarkus-run.jar"]
 ```
 
 Each library team bumps their own image on their own cadence; the
@@ -295,9 +297,9 @@ a Quarkus/Funqy runtime ships:
 ```
 /opt/kalfda/fragment.yaml      # in the aws extension image
 
-apiVersion: kalfda.org/dependencies/v1
+apiVersion: kalfda.org/dependencies/v1alpha1
 boms:          # -> merged into the generated <dependencyManagement>
-  - io.quarkiverse.amazonservices:quarkus-amazon-services-bom:4.0.0
+  - io.quarkiverse.amazonservices:quarkus-amazon-services-bom:3.3.3
 dependencies:  # -> merged into the generated <dependencies>
               #    (versions managed by the imported BOMs)
   - io.quarkiverse.amazonservices:quarkus-amazon-s3
@@ -305,7 +307,7 @@ dependencies:  # -> merged into the generated <dependencies>
 
 The extension's Runtime CR composes it with the base runtime's toolkit
 image (reused unchanged), materializing the fragment into
-`.kalfda/managed/aws/` in the Containerfile's `src` stage. The *base*
+`.kalfda/managed/aws_lib/` in the Containerfile's `src` stage. The *base*
 runtime's `/bin/materialize` then merges every materialized fragment into
 the generated `pom.xml`, with centralized, deterministic semantics:
 
@@ -416,7 +418,11 @@ Tekton resources directly.
 
 The operator ships one cluster-installed Pipeline and its Tasks
 (`git-clone`, a buildah task building the runtime's Containerfile, a push
-task). For each build of a Function, the operator emits a PipelineRun:
+task). For each build of a Function, the operator emits a PipelineRun.
+Since the Containerfile lives in the Runtime CR (not in the function's
+git repository), the operator renders it and writes it into the shared
+build workspace as an explicit step of the PipelineRun; the buildah task
+then builds it with one `--build-arg` per named image input. Per run:
 
 * The Function controller resolves the runtime's named image inputs from
   the Runtime CR, resolves each tag to a *digest* at PipelineRun-creation

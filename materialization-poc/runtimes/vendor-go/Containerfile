@@ -1,7 +1,7 @@
 # The "Runtime" image: contains materialization logic + build logic + the
 # managed framework sources (pinned deps), on top of the Go builder image.
 #
-# Contract (what the Runtime CRD would describe):
+# Contract (what the Runtime CR would describe):
 #   /bin/materialize  - expects function sources in $1 (default /src), generates
 #                    boilerplate + dependency manifests into <src>/.kalfda/.
 #                    Idempotent; never touches user files.

@@ -39,7 +39,7 @@ and Containerfiles — no operator, no CRDs, no cluster.
    - `runtimes/quarkus-maven-aws/` — a **fragment extension**: composes
      the quarkus-maven toolkit image (reused unchanged) with
      `kalfda-aws_lib`, an image shipping only a declarative dependency
-     fragment (`fragment.yaml`, schema `kalfda.io/dependencies/v1`: BOM
+     fragment (`fragment.yaml`, schema `kalfda.org/dependencies/v1alpha1`: BOM
      imports + dependencies). The **base runtime's** `/bin/materialize`
      merges all materialized fragments into the generated `pom.xml`
      (deterministic ordering, dedup by groupId:artifactId, version

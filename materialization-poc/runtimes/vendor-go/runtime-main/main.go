@@ -193,7 +193,7 @@ func doCreate(dir, eventtype string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	kalfYaml := fmt.Sprintf("language: go\nruntime: %s\neventtype: %s\n",
+	kalfYaml := fmt.Sprintf("runtime: %s\neventtype: %s\n",
 		meta.name, eventtype)
 	handlerTpl, err := os.ReadFile(filepath.Join(runtimeDir, "handler.go.tpl"))
 	if err != nil {

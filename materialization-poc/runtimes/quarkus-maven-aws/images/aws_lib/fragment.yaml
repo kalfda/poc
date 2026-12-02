@@ -1,8 +1,8 @@
-# The aws extension's managed dependencies (schema kalfda.io/dependencies/v1).
+# The aws extension's managed dependencies (schema kalfda.org/dependencies/v1alpha1).
 # Merged by the base quarkus-maven runtime's /bin/materialize into the generated
 # pom.xml: boms -> <dependencyManagement> imports, dependencies ->
 # <dependencies> (versions managed by the imported BOMs).
-apiVersion: kalfda.io/dependencies/v1
+apiVersion: kalfda.org/dependencies/v1alpha1
 
 boms:
   - io.quarkiverse.amazonservices:quarkus-amazon-services-bom:3.3.3

@@ -1,3 +1,2 @@
-language: java
 runtime: quarkus-maven-aws
 eventtype: com.amazonaws.s3.ObjectCreated
