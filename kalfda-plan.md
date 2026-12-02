@@ -30,16 +30,28 @@ A system that allows users or their agents to write just the "function" code. A 
 
 A system will provide connections to external systems and event sources, managing credentials and enforcing rules about what service can connect to what. A tooling will generate boilerplate for specific types of event-processing functions. This system will be extensible, so an enterprise can manage their own type and event sources.
 
-A registry of available frameworks or event source types will be managed on the openshift cluster via CRDs. 
+A registry of available frameworks or event source types will be managed on the openshift cluster via CRDs.
 
-(out of scope: A discovery service for event sources, (e.g. actually listing specific SQS queues, kafka topics that are available for the user's functions. Some management tools that allows admins to assign permissions (e.g. manage  IAM Roles for Service Accounts (SQS IAM Policies and Roles with OIDC Trust Policies and creating the k8s service account) for AWS, or manage apache strimzi KafkaTopics and users/roles for in-cluster Kafka)
+The platform has four planes, each independently usable and extensible:
+
+* **Build** - runtimes, materialization, Tekton builds (the core of this document; PoC: materialization-poc/)
+* **Git** - provisioning of function repositories (PoC: git-poc/, the `git.kalfda.org` API group)
+* **Serving & event delivery** - running functions, scaling them (including to zero), delivering events to them (KEDA, Triggers - see "Serving and event delivery" below)
+* **Credentials & policy** - who may consume what (the `Credential` CR seam; the admin tooling that creates IAM roles / Kafka users on top of it is out of scope)
+
+
+(out of scope for now:
+
+* a discovery service for event sources - actually listing the specific SQS queues / kafka topics that are available for the user's functions;
+* admin management tooling that assigns permissions - e.g. managing IAM Roles for Service Accounts (SQS IAM policies and roles with OIDC trust policies, creating the k8s service account) for AWS, or managing Apache Strimzi KafkaTopics and users/roles for in-cluster Kafka. The `Credential` CR (see "Credentials and policy" below) is the seam where such tooling will plug in.)
+
 
 
 Scenario:
 
 A developer wants to implement a function (running on an in-house openshift cluster) that processes files stored in an AWS s3 bucket (using an SQS queue)
 
-(we'll assume that the user has ~/.kube/config towards an openshift cluster, context set on their namespace, and their namespace has an "sqs-consumer" serviceaccount that is configured with IRSA)
+(we'll assume that the user has ~/.kube/config towards an openshift cluster, context set on their namespace, and that an admin has created a `Credential` CR named `sqs-foo-processor` (kind `aws-irsa`) permitting access to the SQS queue - see "Credentials and policy" below)
 
 
 
@@ -58,21 +70,42 @@ acme-go             go
 Shows various versions of a vendor-provided runtimes, and a custom enterprise provided runtime (acme). (these Runtimes are cluster-scoped CRDs on the cluster)
 
 ```
-$ oc get eventtypes.kalfda.org -l languages.kalfda.org/go=true
-TYPE                            RUNTIMES
-http                            vendor-go:2.1,vendor-go:2.0
-cloudevents                     vendor-go:2.1,vendor-go:2.0
-com.amazonaws.s3.ObjectCreated  acme-go,vendor-go-aws:2.1
-com.amazonaws.s3.ObjectDeleted  acme-go,vendor-go-aws:2.1
+$ oc get eventtypes.kalfda.org
+TYPE                            COMMON TRIGGERS
+http                            http
+cloudevents                     http
+com.amazonaws.s3.ObjectCreated  sqs
+com.amazonaws.s3.ObjectDeleted  sqs
 ...
-com.acme.OrderCreated           acme-go
-com.acme.OrderShipped           acme-go
+com.acme.OrderCreated           http,sqs
+com.acme.OrderShipped           http,sqs
 ...
+
+$ oc get triggerkinds.kalfda.org
+KIND       MODE     ADAPTER               CREDENTIAL KINDS
+http       http     -                     -
+sqs        queue    kalfda-sqs-adapter    aws-irsa
+kafka      queue    kalfda-kafka-adapter  strimzi-user,sasl-plain
 ```
 
-(Type (or EventType?) is another cluster-scoped CRD)
+EventType is a cluster-scoped CRD describing the *payload contract*: the
+event schema and how it maps onto a type-safe handler argument in each
+language (`com.acme.OrderCreated` -> a Go struct / a Java record, handler
+stub `onOrderCreated`). `commonTriggers` is only a UX default for `kalf
+create` inference - in principle any eventtype can arrive over any trigger
+kind.
 
-Available Event types depend on the language runtime (the language "runtime" or an extension has to provides the event type parsing/conversion. If the actual type is not available, it may be possible to use a generic "http" type (where the http request is passed on to the function, or a "cloudevent", where a generic cloudevent is passed on to the function).
+TriggerKind (also cluster-scoped) describes the *delivery contract*: how
+events of any eventtype are carried to a function (see "Serving and event
+delivery" below). Note that "http" is a trigger kind, not an eventtype,
+and "cloudevents" is an envelope convention that eventtypes may opt into
+(delivered as a CloudEvent with `type:` set to the eventtype name) - which
+is exactly how the PoC's dispatch works (`Ce-Type` header routing).
+
+Which runtimes can *parse* which eventtypes is a per-runtime support matrix
+declared in the Runtime CR (see below). If a runtime does not support an
+eventtype, the generic `http` eventtype (raw request passed to the
+function) or `cloudevents` may be usable instead.
 
 The Runtime CR specifies the image (or images), and the instructions (Containerfile?) required to materialize and build a function. Usually it will be a single image, but can be multiple, e.g.
 
@@ -84,7 +117,12 @@ Here, the vendor provides the http and cloudevents in the core "vendor-go" runti
 
 The company also maintains its own extension image "acme-go", providing the acme event-type templates and glue and perhaps includes additional libraries (e.g. which perhaps provides APIs to some internal acme services), which is built on top of vendor-go-aws (and thus also supports everything that the base runtime supports.
 
-The cluster-scoped EventTypes CRs may be configured to not list e.g. acme-go for "http" type for whatever reason, or list both the upstream vendor and the company-internal in a specific order (so that the first one would be used by default)
+The Runtime CR declares, alongside its image inputs and Containerfile, two
+support lists: `eventTypes` (which payloads it can parse / materialize
+typed handlers for) and `triggers` (which delivery modes it implements
+*natively* - e.g. `sqs: native` vs `kafka: adapter`; see "Adapters"
+below). A runtime can be great at parsing S3 events without implementing
+any SQS consumer glue - the adapter fills that gap.
 
 ```
 oc apply -f <<EOF
@@ -107,10 +145,26 @@ spec:
   repository:
     repositoryClaimRef:
       name: foo_processor
+---
+apiVersion: kalfda.org/v1alpha1
+kind: Trigger
+metadata:
+  name: foo_processor
+  namespace: foobar
+spec:
+  functionRef: foo_processor
+  triggerKind: sqs
+  eventtype: com.amazonaws.s3.ObjectCreated
+  source:
+    ref: https://sqs.us-east-1.amazonaws.com/123456789012/foo_processor
+  credentialRef:
+    name: sqs-foo-processor
 EOF
 ```
 
-Which instructs the operator to setup a git repository (may eventually support various backends), perhaps there may be a SourceRepositoryClaimConfiguration or something that would allow users to upload their own gpg public key in advance for all their future repository claims, so the provisioned repositories can be pulled by their key.)
+Which instructs the operator to setup a git repository (may eventually
+support various backends; note the separate `git.kalfda.org` API group -
+git provisioning is an independent operator, PoC'd separately in git-poc/), perhaps there may be a SourceRepositoryClaimConfiguration or something that would allow users to upload their own gpg public key in advance for all their future repository claims, so the provisioned repositories can be pulled by their key.)
 
 Once provisioned, the Function status gets updated with the repository claim reference, so the user can see the git clone URL in the Function.
 
@@ -127,6 +181,8 @@ The `template` field customizes the function generation (by passing the specifie
 The materialization and building process:
 
 The core principle is that the committed source code of a function never contains any explicit versions (no go.mods, pom.xmls ...) and no boilerplate code (e.g. the http server bits). The source code may contain a kalf.yaml, with the same information as on the Function CR (runtime/template config)
+
+Authority rule: kalf.yaml is authoritative for everything that affects materialization (runtime, eventtype/template config), because it travels with the code that is actually built. The Function CR must agree; when the two diverge (user edits kalf.yaml but not the CR, or vice versa), the operator surfaces a `ConfigDrift` condition on the Function CR rather than guessing which one to use. Note that the Trigger split (see "Serving and event delivery") keeps this surface small: only runtime + eventtype are ever duplicated - the concrete source binding, delivery options and credentials never live in kalf.yaml, since changing them must not require a rebuild.
 
 To build the function, the committed source code is always copied on top of the fresh runtime-materialized tree.
 
@@ -172,11 +228,16 @@ language toolchain image (e.g. `registry.access.redhat.com/hi/go:latest`):
   (with `kalf.yaml`), and (re)generates all boilerplate: the language
   dependency manifest (`go.mod` / `pom.xml` - the *only* place versions
   exist), the `main()`/server wiring, event-type dispatch, and the managed
-  framework library sources. It must be idempotent and may only ever write
+  framework library sources. It must be idempotent, may only ever write
   *runtime-owned* files (generated files are kept clearly separated, e.g.
   under `.kalfda/` and/or gitignored, so nothing generated is ever
-  committed). This is what `kalf materialize` invokes (via the `src`
-  build target - see below), so local dev and CI builds use byte-identical
+  committed), and must *prune* stale runtime-owned files - paths generated
+  by an older runtime version but no longer generated now - before
+  regenerating (otherwise such files survive `COPY . /src/` and leak into
+  builds; the same pruning applies when `kalf materialize` exports `/src`
+  back over a checkout, and the build context must exclude generated paths
+  via a runtime-provided ignore list). This is what `kalf materialize`
+  invokes (via the `src` build target - see below), so local dev and CI builds use byte-identical
   materialization logic.
 * `/bin/build`   - expects a fully materialized source tree and produces a
   runnable artifact (e.g. `bin/function`).
@@ -273,11 +334,17 @@ build (a function is *never* built from its committed sources alone, but
 always from fresh-materialized-tree-on-top-of-sources), and the build
 steps are fully determined by the current runtime inputs.
 
-Runtime extensions (e.g. `acme-go` extending `vendor-go-aws`) simply
-inherit the parent runtime's image list (adding or overriding entries *by
-name*) and its Containerfile, layering additional materialization logic
-and/or managed sources on top of the parent's - the same name-based
-inheritance semantics as the materialization itself.
+Runtime extensions (e.g. `acme-go` extending `vendor-go-aws`) inherit the
+parent runtime's image list, adding or overriding entries *by name*.
+Containerfile inheritance is deliberately *not* text-level composition:
+an extension carries a full Containerfile that re-states the parent's
+stages (as in the PoC) - duplication, but explicit and reviewable.
+Platform tooling will lint extensions against their declared base runtime
+(image-input compatibility, the `src`-stage contract, fragment schema) and
+flag drift when the base's Containerfile changes. If the duplication
+proves painful in practice, a declarative Containerfile-composition
+mechanism (named insertion points in the base) is the planned evolution -
+but it is not needed for the MVP.
 
 The extension model: fragments vs. runtime extensions
 -----------------------------------------------------
@@ -315,6 +382,10 @@ the generated `pom.xml`, with centralized, deterministic semantics:
 * deduplicated by `groupId:artifactId`
 * the same coordinate with different versions in different fragments is
   a *hard error* - never silent last-writer-wins
+* fragments declare their schema `apiVersion`; the resolver validates it
+  against the base runtime's supported fragment schema version and
+  hard-fails on skew, so an old extension image composed with a new base
+  runtime is a visible error, not a silent mis-merge
 
 Version pinning stays where it belongs: the Quarkus platform version is
 pinned by the base runtime's toolkit image, the AWS BOM version by the
@@ -537,4 +608,225 @@ thin layer over Tekton - a possible future swap behind the
 Function->PipelineRun seam, but an avoidable extra dependency for now),
 and operator-spawned buildah pods (fine for an MVP, but reinvents status,
 logs, retries and concurrency that Tekton provides for free).
+On the serving side: Knative Serving/Eventing (rejected for now - one
+substrate, KEDA, covers both http triggers (http add-on, scale-to-zero)
+and queue triggers (native scalers), and Knative Eventing's
+broker/channel machinery is avoidable given adapters + Triggers; it
+remains a possible future swap behind the Trigger->workload seam).
+
+Serving and event delivery
+==========================
+
+(The serving side deliberately reuses the same two principles as the build
+side: a strict code/config split, and platform-owned machinery around a
+thin runtime-owned contract.)
+
+The handler contract
+--------------------
+
+User code is a mode-agnostic `handle(event) -> result` function. Everything
+that wraps it - an HTTP server, an SQS consumer loop, a Kafka consumer - is
+runtime-owned generated code (materialization output). Each mode's wrapper
+must emit the same observability envelope (metrics labels, tracing,
+structured log format, graceful shutdown), so cross-cutting concerns stay
+uniform across modes and languages even though the transport differs.
+
+Modes
+-----
+
+Modes are per-transport, not per-family: `http`, `sqs` and `kafka` are
+*separate* modes (SQS visibility-timeout/delete-on-success and Kafka
+consumer-group/offset-commit semantics are different logic, not a config
+flag). A mode is a triple:
+
+* wrapper code (materializer-generated glue around the handler),
+* serving machinery (the KEDA scaler configuration for the mode),
+* ack/batch semantics (the mode's delivery contract).
+
+Mode configuration (queue URL, topic, consumer group, batch size, ...) is
+read from the environment at runtime: changing which queue a function
+consumes, or its delivery options, is a config update and a pod roll -
+*never* a rebuild. This is why the concrete source binding never lives in
+kalf.yaml or in the build.
+
+TriggerKind
+-----------
+
+Cluster-scoped CRD describing the *delivery contract* - how events of any
+eventtype are carried to functions:
+
+```
+apiVersion: kalfda.org/v1alpha1
+kind: TriggerKind
+metadata:
+  name: sqs
+spec:
+  mode: queue
+  adapter: kalfda-sqs-adapter:1.2   # fallback when the runtime lacks native mode support
+  kedaScaler: aws-sqs-queue
+  delivery:
+    semantics: at-least-once
+    defaultRetry: { maxAttempts: 5, backoff: 30s }
+    dlq: platform-provisioned
+  credentialKinds: [aws-irsa]
+```
+
+(Naming note: FaaS platforms usually call the per-function *binding* a
+"trigger"; the cluster-scoped contract one level up is our addition,
+hence TriggerKind. Also note the name collision with Tekton's Triggers
+(used for build webhooks above) - different API groups (`kalfda.org` vs
+`triggers.tekton.org`), but user-facing docs should always say "kalfda
+Trigger" in mixed contexts.)
+
+Trigger
+-------
+
+Namespaced, per-function binding - the join point between an eventtype
+(payload) and a triggerKind (delivery):
+
+```
+apiVersion: kalfda.org/v1alpha1
+kind: Trigger
+metadata:
+  name: foo_processor
+  namespace: foobar
+spec:
+  functionRef: foo_processor
+  triggerKind: sqs
+  eventtype: com.amazonaws.s3.ObjectCreated
+  source:
+    ref: https://sqs.us-east-1.amazonaws.com/123456789012/foo_processor
+  credentialRef:
+    name: sqs-foo-processor
+  delivery:
+    maxAttempts: 3
+```
+
+Trigger.status records the resolved serving state - the emitted KEDA
+object, native vs adapter mode, the resolved credential and the effective
+delivery policy - the serving-side provenance that mirrors
+`Function.status.lastBuild` on the build side.
+
+Phase 1 allows one Trigger per function (one function still handles
+multiple *eventtypes* by dispatching inside the wrapper, as the PoC's
+Funqy runtime already does); the CRD shape leaves room for many-to-many
+(shared sources, competing consumers) without a schema break.
+
+Adapters
+--------
+
+When the selected runtime does not implement a mode natively, the operator
+deploys the function with the plain `http` wrapper plus a platform-owned
+*adapter* sidecar for the transport (one generic image per transport,
+written once by the vendor, identical across all runtimes and languages):
+it polls the source (with the function pod's credentials), POSTs each
+event to the function container on localhost:8080, and acks on 2xx (e.g.
+deletes the SQS message once the function responded successfully).
+
+* Adapters are the *reference implementation* of each mode's contract;
+  "native support for mode X" means "passes the mode-X conformance suite"
+  (payload schema at the handler, ack-on-2xx, redelivery policy, batch
+  size, deadline) - testable, not aspirational.
+* Adapters are phase 1: they give every runtime SQS/Kafka support with
+  zero per-runtime work. Native modes (in-process consumer, no localhost
+  hop, batch control) are later per-runtime optimizations; the adapter
+  remains the universal fallback.
+* The adapter image is overridable per TriggerKind, so an enterprise can
+  substitute one that enforces internal authz or DLQ conventions - the
+  platform's natural policy enforcement point, outside both runtimes and
+  function repos.
+
+Serving machinery: KEDA everywhere
+----------------------------------
+
+One autoscaling substrate for all modes; Knative is deliberately not used:
+
+* `http`/`cloudevents` triggers: Deployment + KEDA HTTPScaledObject (the
+  KEDA http add-on), scaling to zero.
+* `sqs`/`kafka` triggers: Deployment + KEDA ScaledObject (the
+  `aws-sqs-queue` / `kafka` scalers), scaling to zero on queue depth /
+  consumer lag.
+
+Accepted property (not a bug): with scale-to-zero on queue modes, the
+first message after idle waits for pod start (~seconds) - KEDA activates
+the pod *because* messages exist.
+
+Platform prerequisites: Tekton (OpenShift Pipelines), KEDA and its http
+add-on, and the in-cluster git server.
+
+Delivery semantics: retry and DLQ
+---------------------------------
+
+"Retry policy" is three different things, with three homes:
+
+* transport-native redelivery (an SQS queue's own redrive policy): owned
+  by whoever provisions the source;
+* adapter/wrapper-level retry (how often the event is (re)delivered to
+  the handler, backoff, what counts as failure): defaults on the
+  TriggerKind, overridable per Trigger;
+* handler-level retries (in-process, around the user's code): part of the
+  mode/wrapper contract.
+
+Trigger-level overrides are expressed in semantic terms (`maxAttempts`,
+`dlq: true`) - not transport terms - so the same override means the same
+thing on SQS and Kafka; the operator projects it onto the right mechanism
+for the transport. DLQs are platform-provisioned by convention (e.g.
+`<function>-dlq`) rather than user-specified, so cleanup and monitoring
+are uniform.
+
+Sources are *bind-only* in phase 1: the platform never creates queues or
+topics, it only binds functions to existing ones (the Credential CR below
+is the seam for future provisioning tooling).
+
+Credentials and policy
+----------------------
+
+Credentials are referenced by name, never inlined, and never flow through
+the Function CR, kalf.yaml, or the build:
+
+```
+apiVersion: kalfda.org/v1alpha1
+kind: Credential
+metadata:
+  name: sqs-foo-processor
+  namespace: foobar          # admin-managed
+spec:
+  kind: aws-irsa
+  roleArn: arn:aws:iam::123456789012:role/foo_processor
+  permittedSources:
+    - https://sqs.us-east-1.amazonaws.com/123456789012/foo_processor
+```
+
+* For IRSA-style identities, the operator's only action is to copy the
+  role-ARN annotation onto the function's serviceaccount (nothing is
+  stored at all). Secret-based kinds (`sasl-plain`, `mtls`,
+  `strimzi-user`, ...) resolve to a mounted Secret instead. Credential
+  kinds are extensible, mirroring the fragment-extension model.
+* Admission/reconcile check: a Trigger's `credentialRef` is only valid if
+  the credential's `permittedSources` covers the requested source ref;
+  otherwise the Function surfaces a `SourceUnauthorized` condition. This
+  is the "enforcing rules about what can connect to what" requirement,
+  and it lives in the operator - not in runtimes or adapters.
+* Rotation never rebuilds: IRSA stores nothing; secret-based credentials
+  are "update the Secret, roll the pod".
+
+Phased rollout
+--------------
+
+1. `http` mode + adapters for `sqs`/`kafka` (no per-runtime work at all),
+   Deployment+KEDA serving, bind-only sources.
+2. Native modes per runtime (conformance-tested), mode-aware local
+   execution via `kalf run`.
+3. `file`/Job mode (read event from a path, run as a Kubernetes Job /
+   Tekton step) when a concrete large-object / long-running use case
+   demands it - deliberately last: least shared machinery, most distinct
+   operational story.
+
+Function status conditions (inventory)
+--------------------------------------
+
+`BuildOutdated` (input digests stale), `ConfigDrift` (kalf.yaml vs
+Function CR), `SourceUnauthorized` (credential does not permit the
+source), plus Trigger-status conditions for delivery health. Keep this
+list curated - conditions are the platform's user-facing contract.
 
