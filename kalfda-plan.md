@@ -149,7 +149,8 @@ support lists: `eventTypes` (which payload contracts it can parse /
 materialize typed handlers for), `interfaces` (which handler interfaces
 it implements: `typed`, `cloudevents`, `http`), and `triggers` (which
 delivery modes it implements *natively* - e.g. `sqs: native` vs
-`kafka: adapter`; see "Adapters" below). A runtime can be great at parsing S3 events without implementing
+`kafka: adapter` - a "native" claim being a passed conformance-suite
+version, see "Adapters" and "The mode conformance suite" below). A runtime can be great at parsing S3 events without implementing
 any SQS consumer glue - the adapter fills that gap.
 
 ```
@@ -1007,6 +1008,35 @@ deletes the SQS message once the function responded successfully).
   substitute one that enforces internal authz or DLQ conventions - the
   platform's natural policy enforcement point, outside both runtimes and
   function repos.
+
+The mode conformance suite
+--------------------------
+
+Each mode's *contract* is specified once, as a per-mode contract document:
+the payload shape at the handler, ack semantics, redelivery policy,
+batching, deadline behavior, and the observability envelope (metrics
+labels, tracing, structured log format) - the TriggerKind CR sketches the
+knobs; the contract doc is the prose. The conformance suite is the
+contract's executable form, and it is what makes "native support" a
+verifiable claim rather than the runtime author's assertion:
+
+* The suite ships *with the reference adapter* (same repo, same release
+  cadence) as a versioned container image: it deploys a probe function in
+  the mode under test against an emulated source (e.g. an SQS-compatible
+  test queue) and asserts every contract item - including the
+  observability envelope, which is part of each mode's contract.
+* "Native support for mode X" in the Runtime CR means "passes the mode-X
+  suite", with the passed suite version recorded alongside the claim
+  (skew handled like fragment schema versions: an old claim against a
+  newer suite is a visible error, not a silent pass).
+* Runtime authors run the suite in their CI against candidate runtimes;
+  that is the MVP. Platform-side certification - the operator (or an
+  admin tool) running the suite against installed Runtime CRs before
+  honoring `native`, falling back to the adapter otherwise - is a later
+  hardening step, not MVP.
+* Enterprise-substituted adapter images (per TriggerKind) are certified
+  against the same suite, so a policy-enforcing adapter provably still
+  honors the delivery contract.
 
 Serving machinery: KEDA everywhere
 ----------------------------------
