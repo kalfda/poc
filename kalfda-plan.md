@@ -894,7 +894,8 @@ User code is a mode-agnostic `handle(event) -> result` function. Everything
 that wraps it - an HTTP server, an SQS consumer loop, a Kafka consumer - is
 runtime-owned generated code (materialization output). Each mode's wrapper
 must emit the same observability envelope (metrics labels, tracing,
-structured log format, graceful shutdown), so cross-cutting concerns stay
+structured log format, graceful shutdown - see "Observability" below),
+so cross-cutting concerns stay
 uniform across modes and languages even though the transport differs.
 
 Modes
@@ -914,6 +915,36 @@ read from the environment at runtime: changing which queue a function
 consumes, or its delivery options, is a config update and a pod roll -
 *never* a rebuild. This is why the concrete source binding never lives in
 kalf.yaml or in the build.
+
+Observability
+-------------
+
+The observability story is OpenTelemetry, and it deliberately introduces
+no new contract of its own - it composes two existing standards with the
+platform's code/config split:
+
+* **The operator-runtime contract is the OTel SDK environment-variable
+  specification** (versioned by the OTel spec itself, honored natively by
+  every language SDK): the operator sets `OTEL_EXPORTER_OTLP_ENDPOINT`,
+  `OTEL_EXPORTER_OTLP_PROTOCOL`, sampling policy and propagators on the
+  function pod - alongside the mode configuration env vars above. Backend
+  or collector changes are a config update and at most a pod roll - never
+  a rebuild, same rule as mode config.
+* **Runtime-owned wrappers use the OTel SDK directly** - the one place
+  where per-language instrumentation is supposed to be written once, by
+  the runtime owner. Wrappers must NOT rely on agent auto-injection
+  (the OpenTelemetry operator's `Instrumentation` CR), which would
+  double-instrument; wrappers set `OTEL_SERVICE_NAME` / resource
+  attribute defaults and emit the mode's observability envelope (the
+  uniform spans, metrics labels and structured log fields defined in each
+  mode's contract, asserted by the mode conformance suite).
+* **Collector topology is a platform concern**, mapped onto the
+  OpenTelemetry operator's CRDs where an enterprise runs one: a sidecar
+  collector on localhost (`:4317`/`:4318`, the SDK defaults) or a
+  namespace/cluster gateway selected by the endpoint env var - the same
+  configuration-concern-only shape as registry selection. An optional
+  `Instrumentation` CR may exist for functions wanting agent-level
+  extras; the env-var contract still governs the envelope.
 
 TriggerKind
 -----------
