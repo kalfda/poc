@@ -139,12 +139,12 @@ metadata:
   name: foo_processor
   namespace: foobar
 spec:
-  runtime: acme-go
-  template:
-    eventtype: com.amazonaws.s3.ObjectCreated
   repository:
     repositoryClaimRef:
       name: foo_processor
+  seed:                          # one-shot: only used to initialize an
+    runtime: acme-go             # empty repository; afterwards kalf.yaml
+    eventtype: com.amazonaws.s3.ObjectCreated   # in the repo is authoritative
 ---
 apiVersion: kalfda.org/v1alpha1
 kind: Trigger
@@ -154,7 +154,6 @@ metadata:
 spec:
   functionRef: foo_processor
   triggerKind: sqs
-  eventtype: com.amazonaws.s3.ObjectCreated
   source:
     ref: https://sqs.us-east-1.amazonaws.com/123456789012/foo_processor
   credentialRef:
@@ -176,13 +175,18 @@ A Function CR can also be created with an existing git repository
       name: ...
 ``` 
 
-The `template` field customizes the function generation (by passing the specified parameters to the runtime's materialization process)
+Note what the Function spec does *not* contain: no runtime, no eventtype,
+no template configuration. That lives in kalf.yaml, in the repository -
+see the authority rule below. (The optional `seed` block is a one-shot:
+the operator uses it to invoke `/bin/create` against an empty repository
+and then never looks at it again - the seeded kalf.yaml is authoritative
+from that point on. `kalf create` is the local equivalent.)
 
 The materialization and building process:
 
-The core principle is that the committed source code of a function never contains any explicit versions (no go.mods, pom.xmls ...) and no boilerplate code (e.g. the http server bits). The source code may contain a kalf.yaml, with the same information as on the Function CR (runtime/template config)
+The core principle is that the committed source code of a function never contains any explicit versions (no go.mods, pom.xmls ...) and no boilerplate code (e.g. the http server bits). The source code contains a kalf.yaml, which is the *single source of truth* for everything that affects materialization: the runtime reference and the template configuration (e.g. eventtype).
 
-Authority rule: kalf.yaml is authoritative for everything that affects materialization (runtime, eventtype/template config), because it travels with the code that is actually built. The Function CR must agree; when the two diverge (user edits kalf.yaml but not the CR, or vice versa), the operator surfaces a `ConfigDrift` condition on the Function CR rather than guessing which one to use. Note that the Trigger split (see "Serving and event delivery") keeps this surface small: only runtime + eventtype are ever duplicated - the concrete source binding, delivery options and credentials never live in kalf.yaml, since changing them must not require a rebuild.
+Authority rule: kalf.yaml is authoritative *because it travels with the code that is actually built* - there is no second copy to disagree with. The operator reads kalf.yaml from the repository and reflects it into the Function CR status (observed runtime, observed eventtype, observed source revision), Flux-style. Changing the runtime or eventtype means editing kalf.yaml and pushing; the platform follows the repo. Per-build and per-deployment overrides (if ever needed) belong to FunctionBuild and FunctionDeployment respectively - never to the Function CR. Everything that must not trigger a rebuild (concrete source binding, delivery options, credentials) lives in the Trigger, outside the repo entirely.
 
 To build the function, the committed source code is always copied on top of the fresh runtime-materialized tree.
 
@@ -476,9 +480,10 @@ kalf build      # podman build of the runtime's Containerfile (ARGs
 ```
 
 On the cluster, the same contract maps onto the CRs: the Runtime CR
-specifies the named image inputs and the Containerfile; the Function CR
-only specifies the runtime reference and the template configuration (e.g.
-eventtype) - never any image versions.
+specifies the named image inputs and the Containerfile; kalf.yaml (in the
+function repository) specifies the runtime and template configuration -
+never any image versions; each FunctionBuild records the resolved inputs
+it actually used.
 
 Building function images on the cluster (Tekton)
 --------------------------------------------------
@@ -539,32 +544,38 @@ Runtime/acme-java status:
       ref: registry.acme.example/lib-persistence@sha256:456...
 ```
 
-* The Function CR status records the digests actually used for the current
-  build (operator-written build provenance - never user input):
+* Each FunctionBuild CR records the digests actually used for that build
+  (operator-written build provenance - never user input):
 
 ```
-Function/foo_processor status:
-  lastBuild:
-    runtime: acme-java
-    image: image-registry.openshift-image-registry.svc:5000/foobar/foo_processor@sha256:789...
-    inputs:
-      base: sha256:abc...
-      toolkit: sha256:111...
-      lib_messaging: sha256:def...
-      lib_persistence: sha256:456...
+FunctionBuild/foo_processor-8f2ab status:
+  functionRef: foo_processor
+  sourceRevision:
+    sha: abc123...
+    kalf:                       # kalf.yaml as observed at build time
+      runtime: acme-java
+      eventtype: com.acme.OrderCreated
+  image: image-registry.openshift-image-registry.svc:5000/foobar/foo_processor@sha256:789...
+  inputs:
+    base: sha256:abc...
+    toolkit: sha256:111...
+    lib_messaging: sha256:def...
+    lib_persistence: sha256:456...
+  pipelineRun: foo_processor-8f2ab
 ```
 
 * Reconcile rule: **rebuild iff `Runtime.status.resolvedImages` differs
-  from `Function.status.lastBuild.inputs`** (or the source revision
-  changed). This is the CVE/mass-rebuild story: when any single input
-  image of a runtime is updated (e.g. the `lib_messaging` team ships a
-  patched dependency set, or a new OpenJDK base), every Function built on
-  that runtime is automatically identified as outdated and re-built.
-  During such mass rebuilds, Functions surface a `BuildOutdated`
-  condition so users can see *why* their function is being rebuilt.
-* The function's Deployment references the built image by *digest*, so
-  `Function.status.lastBuild` doubles as a provenance record: one can
-  always tell which exact input images a running function was built from.
+  from the inputs of the Function's latest build on that source revision**
+  (or the source revision changed). This is the CVE/mass-rebuild story:
+  when any single input image of a runtime is updated (e.g. the
+  `lib_messaging` team ships a patched dependency set, or a new OpenJDK
+  base), every Function built on that runtime is automatically identified
+  as outdated and a new FunctionBuild is created. During such mass
+  rebuilds, Functions surface a `BuildOutdated` condition so users can see
+  *why* their function is being rebuilt.
+* The FunctionDeployment references the built image by *digest*, so the
+  FunctionBuild CR doubles as a provenance record: one can always tell
+  which exact input images a running function was built from.
 
 (Digest equality is the pragmatic 80% of provenance; full attestation
 (SBOMs, build provenance metadata) can be layered on later without
@@ -613,6 +624,93 @@ substrate, KEDA, covers both http triggers (http add-on, scale-to-zero)
 and queue triggers (native scalers), and Knative Eventing's
 broker/channel machinery is avoidable given adapters + Triggers; it
 remains a possible future swap behind the Trigger->workload seam).
+
+Function lifecycle: Function, FunctionBuild, FunctionDeployment
+==============================================================
+
+(Earlier revisions carried runtime/template config on the Function CR,
+which forced a "kalf.yaml vs Function CR - who wins?" rule. The fix was
+to stop using one CRD for three jobs: the logical function, its builds,
+and its deployments.)
+
+**`Function`** - the logical function. Its spec is minimal: the repository
+reference (RepositoryClaim or existing URL) and, optionally, a one-shot
+`seed` block (runtime + eventtype) used only to initialize an empty
+repository via `/bin/create`. Everything materialization-related is read
+from kalf.yaml in the repo and reflected into Function.status (observed
+runtime, eventtype, source revision) - Flux-style, single source of truth.
+
+**`FunctionBuild`** - an immutable record of one build. Created by the
+operator (on push, runtime-input change, manual rebuild annotation) or,
+later, directly by users/CI for candidate builds:
+
+```
+apiVersion: kalfda.org/v1alpha1
+kind: FunctionBuild
+metadata:
+  name: foo_processor-8f2ab
+  namespace: foobar
+spec:
+  functionRef: foo_processor
+  source:
+    ref: main                  # branch / PR / tag; resolved at build time
+  # runtime inputs default to the function's (kalf.yaml-declared) runtime;
+  # optionally pinned/overridden here for candidate testing
+```
+
+Its status carries the full provenance (source revision, observed kalf.yaml,
+resolved input digests, resulting image digest, PipelineRun reference).
+This is where CI/CD lands naturally:
+
+* **Branch/PR builds**: a FunctionBuild with `source.ref: feature-x` - no
+  deployment implied, image tagged immutably per build.
+* **Runtime-input rebuilds**: the operator fans out new FunctionBuilds for
+  every function whose latest build has stale inputs (see the rebuild
+  rule above).
+* **Build history**: `oc get functionbuilds -l kalfda.org/function=...`.
+
+**Registry garbage collection** is managed through FunctionBuild
+lifecycle: the operator finalizes FunctionBuilds (deleting the registry
+tag) according to policy - keep last N succeeded, keep last M days,
+always retain builds referenced by a FunctionDeployment. Deletion never
+GC's a build that is currently deployed (reference check under the
+finalizer), so today's unbounded `:<git-sha>` tag accumulation becomes a
+managed, auditable resource.
+
+**`FunctionDeployment`** - the running workload:
+
+```
+apiVersion: kalfda.org/v1alpha1
+kind: FunctionDeployment
+metadata:
+  name: foo_processor
+  namespace: foobar
+spec:
+  functionRef: foo_processor
+  buildRef: foo_processor-8f2ab     # explicit promotion (by digest)
+  # or: buildSelector: { branch: main, latest: true }  # roll forward on green
+  minScale: 0
+  # resource overrides, ...
+```
+
+This is what makes promotion real: the *same* FunctionBuild digest can be
+deployed to a staging namespace, soak-tested, then promoted to production
+by creating/updating a FunctionDeployment there - the same immutable
+artifact crosses environments, no rebuild, no inter-environment drift.
+Blue-green/canary is later expressible as two FunctionDeployments of one
+Function with different buildRefs plus a traffic split. It also separates
+"what runs" (FunctionDeployment: KEDA objects, the Trigger's wiring
+target, replica policy) from "what was built" (FunctionBuild).
+
+Per-build overrides (e.g. a pinned runtime input for testing) belong to
+FunctionBuild; per-deployment overrides (resources, minScale) belong to
+FunctionDeployment; the Function CR stays override-free - every override
+re-opens the two-sources problem.
+
+Phase 1: the operator creates FunctionBuilds and maintains one implicit
+FunctionDeployment per Function (latest successful build of the default
+branch); explicit FunctionDeployments and user/CI-created candidate
+builds come in phase 2, without schema changes.
 
 Serving and event delivery
 ==========================
@@ -681,8 +779,8 @@ Trigger" in mixed contexts.)
 Trigger
 -------
 
-Namespaced, per-function binding - the join point between an eventtype
-(payload) and a triggerKind (delivery):
+Namespaced, per-function binding - the join point between a function
+and a concrete source, carrying its delivery policy:
 
 ```
 apiVersion: kalfda.org/v1alpha1
@@ -693,7 +791,6 @@ metadata:
 spec:
   functionRef: foo_processor
   triggerKind: sqs
-  eventtype: com.amazonaws.s3.ObjectCreated
   source:
     ref: https://sqs.us-east-1.amazonaws.com/123456789012/foo_processor
   credentialRef:
@@ -702,10 +799,16 @@ spec:
     maxAttempts: 3
 ```
 
+(There is deliberately no `eventtype` field on the Trigger: which
+eventtypes the function handles is kalf.yaml's business - the wrapper
+dispatches on the event content, as the PoC's `Ce-Type` routing already
+does. The Trigger is purely about *where events come from and how they
+are delivered*.)
+
 Trigger.status records the resolved serving state - the emitted KEDA
 object, native vs adapter mode, the resolved credential and the effective
-delivery policy - the serving-side provenance that mirrors
-`Function.status.lastBuild` on the build side.
+delivery policy - the serving-side provenance that mirrors the
+FunctionBuild CR on the build side.
 
 Phase 1 allows one Trigger per function (one function still handles
 multiple *eventtypes* by dispatching inside the wrapper, as the PoC's
@@ -825,8 +928,9 @@ Phased rollout
 Function status conditions (inventory)
 --------------------------------------
 
-`BuildOutdated` (input digests stale), `ConfigDrift` (kalf.yaml vs
-Function CR), `SourceUnauthorized` (credential does not permit the
-source), plus Trigger-status conditions for delivery health. Keep this
-list curated - conditions are the platform's user-facing contract.
+`BuildOutdated` (input digests stale), `SourceUnauthorized` (credential
+does not permit the source), plus Trigger-status conditions for delivery
+health. (Observed kalf.yaml config is reflected in Function status, not
+as a condition - there is nothing to drift against.) Keep this list
+curated - conditions are the platform's user-facing contract.
 
