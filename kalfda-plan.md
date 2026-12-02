@@ -180,59 +180,282 @@ image (e.g. `registry.access.redhat.com/hi/go:latest`):
   scaffolding logic.
 * `/bin/build`   - expects a fully scaffolded source tree and produces a
   runnable artifact (e.g. `bin/function`).
-* `/bin/meta`    - prints the runtime's self-description (its name and the
-  final base runtime image) from a `runtime.yaml` inside the image. Tooling
-  uses this so it never has to hardcode or cache runtime facts.
+* `/bin/meta`    - prints the runtime's self-description (its name and
+  self-identifying metadata). The set of input images is *not* smuggled
+  through the image - it is declared declaratively in the Runtime CR
+  (see below), so tooling never has to run the image to learn runtime
+  facts.
 
-The important property: the final base runtime image (e.g.
-`registry.access.redhat.com/hi/core-runtime:latest`) is *runtime-owned*
-state, exactly like dependency versions. Functions never record it - not in
-`kalf.yaml`, not in the Function CR. A security update is therefore always
-just: rebuild the runtime image (which picks up fresh toolchain/base images
-and fresh pinned dependencies) and rebuild the functions. No function
-repository ever needs to change.
+The important property: all input images (the final base runtime image,
+the scaffold/build image, any managed-library images) are *runtime-owned*
+state, exactly like dependency versions. Functions never record them - not
+in `kalf.yaml`, not in the Function CR spec. A security update is therefore
+always just: rebuild whichever runtime input image changed (which picks up
+fresh toolchain/base images and fresh pinned dependencies) and rebuild the
+functions. No function repository ever needs to change.
 
 Building a function is a single generic, runtime-agnostic multi-stage
-Containerfile, parameterized with the runtime image (resolved via the
-Runtime CR / `kalf.yaml` `runtime:` field) and the base image (resolved from
-the runtime itself):
+Containerfile. A runtime is not necessarily a single image - it is a *graph
+of named input images* plus the Containerfile that composes them. The
+Runtime CR declares the list of named image inputs; the Containerfile
+references them by name (one `ARG` per input). Roles like "scaffold" or
+"final base" are conventions of the runtime's Containerfile, not enforced
+by the platform.
+
+A simple runtime (single image doing scaffold+build, plus a minimal final
+base):
 
 ```
-ARG RUNTIME_IMAGE   # e.g. vendor.com/kalfda-go-runtime
-ARG BASE_IMAGE      # e.g. registry.access.redhat.com/hi/core-runtime
+ARG scaffold      # e.g. vendor.com/kalfda-go-runtime
+ARG base          # e.g. registry.access.redhat.com/hi/core-runtime
 
-FROM ${RUNTIME_IMAGE} AS scaffold   # 1. fresh scaffold always applied on
-COPY . /src/                        #    top of the committed (boilerplate-
-RUN /bin/scaffold /src              #    free) function sources
+FROM ${scaffold} AS scaffold       # 1. fresh scaffold always applied on
+COPY . /src/                       #    top of the committed (boilerplate-
+RUN /bin/scaffold /src             #    free) function sources
 
-FROM ${RUNTIME_IMAGE} AS build      # 2. compile with the runtime's build
-COPY --from=scaffold /src /src      #    logic
+FROM ${scaffold} AS build          # 2. compile with the runtime's build
+COPY --from=scaffold /src /src     #    logic
 RUN /bin/build /src
 
-FROM ${BASE_IMAGE}                  # 3. only the artifact goes into the
+FROM ${base}                       # 3. only the artifact goes into the
 COPY --from=build /src/bin/function /bin/function   # minimal managed base
+EXPOSE 8080
+USER 1001
+ENTRYPOINT ["/bin/function"]
 ```
+
+A composite runtime - e.g. an enterprise Java runtime built on a vendor
+OpenJDK base, with independently-versioned managed libraries, each
+contributing dependency fragments that the scaffold merges into the
+generated (runtime-owned) root `pom.xml`:
+
+```
+ARG base              # e.g. registry.access.redhat.com/ubi9/openjdk-21
+ARG scaffold          # vendor.example/kalfda-java-runtime:2.1
+ARG lib_messaging     # registry.acme.example/lib-messaging:1.4
+ARG lib_persistence   # registry.acme.example/lib-persistence:2.0
+
+FROM ${lib_messaging} AS lib_messaging
+FROM ${lib_persistence} AS lib_persistence
+
+FROM ${scaffold} AS scaffold
+COPY . /src/
+# Managed library inputs are materialized into the source tree *before*
+# /bin/scaffold runs, so the scaffold can merge their dependency fragments
+# into the generated pom.xml - and so the "scaffold" target (below) yields
+# a complete, IDE-ready tree.
+COPY --from=lib_messaging /opt/lib /src/.kalfda-managed/messaging
+COPY --from=lib_persistence /opt/lib /src/.kalfda-managed/persistence
+RUN /bin/scaffold /src
+
+FROM ${scaffold} AS build
+COPY --from=scaffold /src /src
+RUN /bin/build /src
+
+FROM ${base}
+COPY --from=build /src/bin/function /bin/function
+```
+
+Each library team bumps their own image on their own cadence; the
+runtime's Containerfile defines *how* the inputs compose, but not *when*.
+Image inputs are referenced by *name*, never by position, so the
+Containerfile stays stable when inputs are added or removed, and so
+extension runtimes can inherit image lists cleanly (see below). Input
+names must be valid ARG identifiers (e.g. `lib_messaging`, not
+`lib-messaging` - Containerfile ARG names cannot contain hyphens).
 
 This guarantees consistency: the scaffolding is a necessary part of every
 build (a function is *never* built from its committed sources alone, but
-always from fresh-scaffold-on-top-of-sources), and the build steps are fully
-determined by the current runtime image.
+always from fresh-scaffold-on-top-of-sources), and the build steps are
+fully determined by the current runtime inputs.
 
-Runtime extensions (e.g. `acme-go` extending `vendor-go-aws`) are simply
-runtime images whose Containerfile `FROM`s the base runtime image and adds
-extra scaffolding logic and/or managed sources, inheriting its entry points.
+Runtime extensions (e.g. `acme-go` extending `vendor-go-aws`) simply
+inherit the parent runtime's image list (adding or overriding entries *by
+name*) and its Containerfile, layering additional scaffolding logic and/or
+managed sources on top of the parent's - the same name-based inheritance
+semantics as the scaffolding itself.
 
-The local CLI (`kalf`) stays a thin wrapper around podman with the images
-above:
+Local development: the `scaffold` target
+----------------------------------------
+
+(The PoC initially ran `/bin/scaffold` with a volume mount for `kalf
+refresh` - but that breaks for composite runtimes: the managed library
+inputs only exist as separate images, reachable solely via multi-stage
+`COPY --from` during a build, so a bare `/bin/scaffold` run could neither
+materialize them into the tree nor merge them into the generated
+dependency manifest. The local tree would be incomplete for IDEs. This
+has been fixed in the PoC - see scaffolding-poc/ - via the mechanism
+below.)
+
+There is exactly one convention beyond "the Runtime brings a
+Containerfile": every runtime's Containerfile must expose a targetable
+stage named `scaffold` that ends with the fully-scaffolded source tree at
+`/src` - with all managed inputs already materialized (see the composite
+example above: the `COPY --from` of library inputs happens *inside* the
+scaffold stage, before `/bin/scaffold` runs).
+
+With that, local development needs no separate code path:
+
+* `kalf refresh` = `podman build --target scaffold` (build context = the
+  function checkout, one `--build-arg` per named image input, resolved
+  from the Runtime CR / local runtime cache), then export the resulting
+  `/src` back over the checkout (`podman create` + `podman cp`). The
+  developer's IDE gets the complete tree: user code, generated
+  boilerplate, and all managed library sources under `.kalfda/managed/`.
+  Because it literally runs the same Containerfile stages the on-cluster
+  build runs, local and cluster scaffolding are byte-identical *by
+  construction* - for any composite runtime, without the runtime author
+  writing any local-dev-specific logic.
+* `kalf create` = run `/bin/create`, which writes *only* the
+  git-committable user-owned files: `kalf.yaml` - recording the selected
+  runtime name, passed explicitly since composite runtimes share a
+  scaffold image - and a handler stub. It deliberately does NOT scaffold:
+  this is exactly the file set the operator pushes to a newly provisioned
+  git repository when a Function CR (with a RepositoryClaim) is created -
+  nothing generated is ever committed, the scaffold is always re-derived
+  afterwards (via `kalf refresh` or a build).
+* `kalf build` = a full build of the same Containerfile (default/final
+  target), with the same ARG resolution.
+
+The local CLI (`kalf`) stays a thin wrapper around podman:
 
 ```
 kalf create --runtime acme-go --eventtype com.amazonaws.s3.ObjectCreated foo_processor
-kalf refresh   # podman run -v $(pwd):/src <runtime-image> /bin/scaffold /src
-kalf build     # podman build -f Containerfile.function (with ARGs from above)
+kalf refresh   # podman build --target scaffold of the runtime's
+               # Containerfile + export of /src into the checkout (see
+               # "Local development: the scaffold target" above)
+kalf build     # podman build -f Containerfile.function (ARGs resolved
+               # from the Runtime CR fetched via the kubeconfig, or its
+               # local runtime cache)
 ```
 
 On the cluster, the same contract maps onto the CRs: the Runtime CR
-specifies the scaffold/build image(s), the base runtime image and scaffold
-parameters; the Function CR only specifies the runtime reference and the
-scaffold configuration (e.g. eventtype) - never any image versions.
+specifies the named image inputs and the Containerfile; the Function CR
+only specifies the runtime reference and the scaffold configuration (e.g.
+eventtype) - never any image versions.
+
+Building function images on the cluster (Tekton)
+--------------------------------------------------
+
+On-cluster builds are implemented with Tekton (the OpenShift Pipelines
+operator), driven entirely by the kalfda operator. The user never touches
+Tekton resources directly.
+
+The operator ships one cluster-installed Pipeline and its Tasks
+(`git-clone`, a buildah task building the runtime's Containerfile, a push
+task). For each build of a Function, the operator emits a PipelineRun:
+
+* The Function controller resolves the runtime's named image inputs from
+  the Runtime CR, resolves each tag to a *digest* at PipelineRun-creation
+  time, and pins the PipelineRun parameters to those digests. Tags (e.g.
+  `:latest`, `:2.1`) never float inside the build itself, so each build is
+  reproducible and the recorded input digests are guaranteed to match what
+  was actually pulled.
+* The build runs the exact same Containerfile that `kalf build` uses
+  locally (byte-identical scaffolding/build logic, one `ARG` per named
+  image input).
+* The push step pushes to the configured registry (see below) with an
+  immutable tag (e.g. `:<git-sha>` or `:<pipeline-run-name>`) plus a
+  floating tag, and reports the resulting image digest as a Tekton result.
+* The operator watches the PipelineRun and copies the results into the
+  Function CR status. Users get logs and status for free via
+  `oc get pipelinerun -l kalfda.org/function=...`.
+* Dependency caches (go module cache, maven `~/.m2`, ...) are shared via
+  Tekton workspaces backed by PVCs, so repeated builds are fast.
+* Build concurrency is bounded by Tekton's concurrency limits; mass
+  rebuilds (see below) are paced/batched by the operator.
+
+Rebuild detection via resolved input digests
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The rebuild condition is fully declarative and needs no event plumbing
+(events/webhooks are only an optimization to trigger reconciliation
+sooner):
+
+* A small runtime-input resolver controller periodically (or on ImageStream
+  tag updates, when inputs are imported as ImageStreams) resolves each
+  Runtime's image inputs and records the digests in the Runtime CR status:
+
+```
+Runtime/acme-java status:
+  resolvedImages:
+    - name: base
+      ref: registry.access.redhat.com/ubi9/openjdk-21@sha256:abc...
+    - name: scaffold
+      ref: vendor.example/kalfda-java-runtime@sha256:111...
+    - name: lib_messaging
+      ref: registry.acme.example/lib-messaging@sha256:def...
+    - name: lib_persistence
+      ref: registry.acme.example/lib-persistence@sha256:456...
+```
+
+* The Function CR status records the digests actually used for the current
+  build (operator-written build provenance - never user input):
+
+```
+Function/foo_processor status:
+  lastBuild:
+    runtime: acme-java
+    image: image-registry.openshift-image-registry.svc:5000/foobar/foo_processor@sha256:789...
+    inputs:
+      base: sha256:abc...
+      scaffold: sha256:111...
+      lib_messaging: sha256:def...
+      lib_persistence: sha256:456...
+```
+
+* Reconcile rule: **rebuild iff `Runtime.status.resolvedImages` differs
+  from `Function.status.lastBuild.inputs`** (or the source revision
+  changed). This is the CVE/mass-rebuild story: when any single input
+  image of a runtime is updated (e.g. the `lib_messaging` team ships a
+  patched dependency set, or a new OpenJDK base), every Function built on
+  that runtime is automatically identified as outdated and re-built.
+  During such mass rebuilds, Functions surface a `BuildOutdated`
+  condition so users can see *why* their function is being rebuilt.
+* The function's Deployment references the built image by *digest*, so
+  `Function.status.lastBuild` doubles as a provenance record: one can
+  always tell which exact input images a running function was built from.
+
+(Digest equality is the pragmatic 80% of provenance; full attestation
+(SBOMs, build provenance metadata) can be layered on later without
+changing this mechanism.)
+
+Build triggers
+~~~~~~~~~~~~~~
+
+* Git push: the in-cluster git server (see git-poc) sends a webhook to a
+  Tekton EventListener, creating a PipelineRun for the affected Function.
+* Runtime input change: detected by the resolver controller via the
+  digest comparison above; the operator fans out new PipelineRuns for all
+  Functions whose inputs are stale. (This borrows the idea of OpenShift
+  ImageStream triggers, but implemented as explicit, observable
+  PipelineRuns.)
+* Manual: `oc annotate function/foo_processor kalfda.org/rebuild=true`
+  (or a `kalf build --remote` convenience command).
+
+Registry selection
+~~~~~~~~~~~~~~~~~~
+
+A small `Registry` config CR (or namespace-level annotation) selects the
+push target and a push secret:
+
+* Default: the internal OpenShift image registry
+  (`image-registry.openshift-image-registry.svc:5000/<function-ns>/<function>`),
+  pushing with a robot/builder service account the operator manages in
+  the function's namespace. The registry can be exposed via a route if
+  external consumers need to pull. (Caveat: not HA by default.)
+* External/hosted registries work with a user-supplied
+  `~/.dockerconfigjson` push secret referenced from the Registry CR; the
+  build task just gets a different destination and secret. Because the
+  build is a plain "buildah build + push", the registry choice stays a
+  pure configuration concern - runtimes and functions are unaffected.
+
+Alternatives considered and rejected: OpenShift BuildConfigs/s2i (the
+Builds operator including s2i and the docker strategy is deprecated in
+recent OCP releases; s2i's output-is-the-builder-image model also conflicts
+with our multi-stage minimal-base requirement), Shipwright (an attractive
+thin layer over Tekton - a possible future swap behind the
+Function->PipelineRun seam, but an avoidable extra dependency for now),
+and operator-spawned buildah pods (fine for an MVP, but reinvents status,
+logs, retries and concurrency that Tekton provides for free).
 
