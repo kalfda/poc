@@ -1,0 +1,10 @@
+# The managed-library image of the acme-go composite runtime. Independently
+# versioned and rebuildable - e.g. the "lib-acme" team shipping a patched
+# dependency set - without touching the vendor-go toolkit image or any
+# function repository.
+FROM scratch
+
+# What the runtime's Containerfile materializes into the function tree
+# (convention: the library's own go.mod declares its module path, which the
+# materialization merges it into the generated root go.mod).
+COPY lib/ /opt/lib/

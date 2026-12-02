@@ -1,6 +1,0 @@
-# The quarkus-maven runtime's self-description. NOTE: dependency versions
-# (the quarkus platform) are deliberately runtime-owned state, pinned here
-# in the scaffold image - never in any function repository or kalf.yaml.
-name: quarkus-maven
-language: java
-quarkusVersion: 3.15.7

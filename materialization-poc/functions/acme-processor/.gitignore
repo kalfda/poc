@@ -1,0 +1,5 @@
+# managed by kalfda - do not edit
+/.kalfda/
+/go.mod
+/main.go
+/bin/

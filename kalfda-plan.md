@@ -156,7 +156,7 @@ How the materialization and building really works
 ----------------------------------------------
 
 (The core of this has been validated as a proof-of-concept using only local
-podman and Containerfiles - see scaffolding-poc/ in this repository. It 
+podman and Containerfiles - see materialization-poc/ in this repository. It 
 needs no operator, no CRDs and no cluster, and the design below maps 1:1
 onto what the Runtime and Function CRs would eventually carry.)
 
@@ -281,7 +281,7 @@ The extension model: fragments vs. runtime extensions
 -----------------------------------------------------
 
 (Validated in the PoC: `runtimes/quarkus-maven` + the
-`runtimes/quarkus-maven-aws` fragment extension - see scaffolding-poc/.)
+`runtimes/quarkus-maven-aws` fragment extension - see materialization-poc/.)
 
 Enterprise extensions come in two kinds, and the distinction matters:
 
@@ -357,7 +357,7 @@ inputs only exist as separate images, reachable solely via multi-stage
 `COPY --from` during a build, so a bare `/bin/materialize` run could neither
 materialize them into the tree nor merge them into the generated
 dependency manifest. The local tree would be incomplete for IDEs. This
-has been fixed in the PoC - see scaffolding-poc/ - via the mechanism
+has been fixed in the PoC - see materialization-poc/ - via the mechanism
 below.)
 
 There is exactly one convention beyond "the Runtime brings a

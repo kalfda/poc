@@ -1,0 +1,32 @@
+# The Runtime "CR": named image inputs + the runtime-owned Containerfile
+# that composes them. This is what the cluster-side Runtime CR would carry
+# (and what `kalf` resolves image ARGs from, using its local runtime cache).
+#
+# In the PoC, image refs are local podman tags; on the cluster they would be
+# registry refs, resolved to digests by the operator at PipelineRun-creation
+# time.
+name: vendor-go
+images:
+  toolkit: localhost/kalfda-runtime-vendor-go
+  base: registry.access.redhat.com/hi/core-runtime:latest
+containerfile: |
+  ARG toolkit
+  ARG base
+
+  # Target "src" (the convention): ends with the fully-materialized
+  # source tree at /src. This is what `kalf materialize` builds (--target
+  # src) and exports into the developer checkout - identical stages
+  # to what the on-cluster build runs.
+  FROM ${toolkit} AS src
+  COPY . /src/
+  RUN /bin/materialize /src
+
+  FROM ${toolkit} AS build
+  COPY --from=src /src /src
+  RUN /bin/build /src
+
+  FROM ${base}
+  COPY --from=build /src/bin/function /bin/function
+  EXPOSE 8080
+  USER 1001
+  ENTRYPOINT ["/bin/function"]
