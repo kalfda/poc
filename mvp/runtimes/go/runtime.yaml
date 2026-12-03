@@ -1,0 +1,39 @@
+# The Runtime "CR": the toolkit/base image inputs + the runtime's *build*
+# Containerfile. This is what the cluster-side Runtime CR would carry (and
+# what `kalf` resolves image ARGs from, using its local runtime cache).
+#
+# The build Containerfile is the second half of the composed Containerfile:
+# it may assume a completed "src" stage with the fully-materialized source
+# tree at /src (provided by the platform-rendered materialization preamble
+# that `kalf` / the operator prepends - see kalf compose logic). Everything
+# from "src" down is runtime-owned: the build step, the final base image,
+# the artifact copy, the entrypoint.
+#
+# In the PoC, image refs are local podman tags; on the cluster they would be
+# registry refs, resolved to digests by the operator at PipelineRun-creation
+# time.
+name: go
+images:
+  toolkit: localhost/kalfda-runtime-go:1.0
+  base: registry.access.redhat.com/hi/core-runtime:latest
+containerfile: |
+  # --- runtime-owned build Containerfile (concatenated after the platform
+  # preamble's src stage; "base" is declared globally by the composed file)
+  ARG base
+
+  # Tests are a separate target, not a step inside /bin/build: the
+  # composed Containerfile exposes a targetable "test" stage ending at
+  # the fully-materialized tree - `kalf test` builds it, and every
+  # managed build builds it before the artifact (see kalfda-plan.md,
+  # "Testing"). Layer-cached after the first run.
+  FROM src AS test
+  RUN /bin/test /src
+
+  FROM src AS build
+  RUN /bin/build /src
+
+  FROM ${base}
+  COPY --from=build /src/bin/function /bin/function
+  EXPOSE 8080
+  USER 1001
+  ENTRYPOINT ["/bin/function"]

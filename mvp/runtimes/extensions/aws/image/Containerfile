@@ -1,0 +1,24 @@
+# The aws extension image: pure DATA, no code. What it contributes to
+# every function composing it is a declarative dependency fragment
+# (schema kalfda.org/dependencies/v1alpha1), merged by the quarkus-maven
+# runtime's /bin/materialize into the generated pom.xml.
+#
+# Extension contract: all content lives under /opt/kalfda; the platform's
+# materialization preamble copies that root into
+# /src/.kalfda/managed/<order>-<name>/ of the function tree.
+FROM scratch
+
+# OCI labels: the authoritative, machine-readable self-description of this
+# extension; on the cluster the importer controller turns them into the
+# Extension CR (the PoC's hand-written extension.yaml stands in for it).
+LABEL \
+  app.kalfda.org/type="extension" \
+  app.kalfda.org/name="aws" \
+  app.kalfda.org/stream="1.0" \
+  app.kalfda.org/default="true" \
+  app.kalfda.org/runtimes="quarkus-maven" \
+  app.kalfda.org/eventtypes="com.amazonaws.s3.ObjectCreated,com.amazonaws.s3.ObjectDeleted" \
+  app.kalfda.org/fragment-schema-version="kalfda.org/dependencies/v1alpha1" \
+  app.kalfda.org/required-config='[{"name":"AWS_REGION","required":true,"description":"AWS region the SDK clients use"}]' 
+
+COPY fragment.yaml /opt/kalfda/fragment.yaml

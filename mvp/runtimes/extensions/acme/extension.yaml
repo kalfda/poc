@@ -1,0 +1,13 @@
+# The Extension "CR": an extension is a *data image*, never a script. It
+# points at an image whose content lives under /opt/kalfda - typically a
+# dependency fragment and/or eventtype templates - and declares which
+# runtimes it is compatible with. Which extensions a function uses is
+# declared in the *function's* kalf.yaml (ordered list), not here.
+#
+# On the cluster this would be a cluster-scoped Extension CR; the resolver
+# would record the image's digest in its status, and a Build would
+# record the digests of the extensions it actually used.
+name: acme
+runtimes:
+  - go
+image: localhost/kalfda-ext-acme:1.0

@@ -1,0 +1,28 @@
+# The quarkus-maven Runtime "CR": the toolkit/base image inputs + the
+# runtime's *build* Containerfile (the second half of the composed
+# Containerfile - it may assume a completed "src" stage at /src, provided
+# by the platform-rendered materialization preamble; see kalfda-plan.md,
+# "The extension model").
+name: quarkus-maven
+images:
+  toolkit: localhost/kalfda-runtime-quarkus-maven:1.0
+  base: registry.access.redhat.com/ubi9/openjdk-21-runtime:latest
+containerfile: |
+  # --- runtime-owned build Containerfile (concatenated after the platform
+  # preamble's src stage; "base" is declared globally by the composed file)
+  ARG base
+
+  # Tests are a separate target, not a step inside /bin/build (which runs
+  # with -DskipTests): `kalf test` builds it, and every managed build
+  # builds it before the artifact (see kalfda-plan.md, "Testing").
+  FROM src AS test
+  RUN /bin/test /src
+
+  FROM src AS build
+  RUN /bin/build /src
+
+  FROM ${base}
+  COPY --from=build /src/target/quarkus-app /app
+  EXPOSE 8080
+  USER 185
+  ENTRYPOINT ["java", "-jar", "/app/quarkus-run.jar"]

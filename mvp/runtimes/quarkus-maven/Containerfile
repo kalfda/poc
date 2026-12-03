@@ -1,0 +1,48 @@
+# The quarkus-maven runtime toolkit image: Funqy (io.quarkus.funqy.Funq)
+# function materialization + maven build logic, on the ubi9/openjdk-21 builder
+# image (which ships maven). The Java equivalent of runtimes/go.
+#
+# Contract (same as go):
+#   /bin/create   - write ONLY the user-owned files (kalf.yaml + the Funq
+#                   function class). What the operator would push to a
+#                   newly provisioned function repo.
+#   /bin/materialize - regenerate all boilerplate (pom.xml, .gitignore) and
+#                   MERGE the extension fragments materialized into
+#                   <src>/.kalfda/managed/*/fragment.yaml. The fragment
+#                   merge logic lives HERE (in the base runtime), not in
+#                   the extensions - extensions are data, runtimes are code.
+#   /bin/build    - mvn package the materialized tree (pure: -DskipTests)
+#   /bin/test     - mvn test the materialized tree (the "test" stage; see
+#                   kalfda-plan.md "Testing")
+#
+# bin/runtime.sh dispatches on argv[0]; it is copied to each entry point
+# name (exec bit preserved by COPY).
+FROM registry.access.redhat.com/ubi9/openjdk-21:latest
+
+# the ubi9 openjdk images default to USER 185; this is a *builder* image,
+# the materialize/build entry points run as root (the final runtime user is
+# set by the build Containerfile's final stage)
+USER 0
+
+# OCI labels: the authoritative, machine-readable self-description of this
+# runtime (read via registry manifest / podman inspect - never by executing
+# the image). On the cluster, the importer controller turns these into the
+# Runtime CR; the PoC's hand-written runtime.yaml stands in for that
+# imported CR.
+LABEL \
+  app.kalfda.org/type="runtime" \
+  app.kalfda.org/name="quarkus-maven" \
+  app.kalfda.org/stream="1.0" \
+  app.kalfda.org/default="true" \
+  app.kalfda.org/language="java" \
+  app.kalfda.org/interfaces="typed,cloudevents" \
+  app.kalfda.org/modes='[{"name":"http","native":"suite/proto-v1"}]' \
+  app.kalfda.org/kalf-yaml-schema-versions="kalfda.org/function/v1alpha1" \
+  app.kalfda.org/fragment-schema-version="kalfda.org/dependencies/v1alpha1"
+
+COPY bin/runtime.sh /usr/local/bin/kalfda-runtime.sh
+COPY bin/runtime.sh /bin/create
+COPY bin/runtime.sh /bin/materialize
+COPY bin/runtime.sh /bin/build
+COPY bin/runtime.sh /bin/test
+COPY files/ /opt/kalfda/runtime/

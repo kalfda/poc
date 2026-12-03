@@ -1,9 +1,40 @@
 # runtimes — the go and quarkus-maven toolkits
 
-Promote the materialization-poc runtimes to the MVP contract: real
-entry points, real labels, real images.
+## Status: prototype implemented
 
-## Scope
+Promoted from materialization-poc/ (vendor-go renamed to `go`), with
+the MVP hardening from the plan:
+
+* **Labels**: full `app.kalfda.org/*` set on both toolkits and both
+  extensions (`extensions/{acme,aws}`); round-tripped through
+  `kalfda-import` in the e2e test
+* **kalf.yaml schema**: `apiVersion` written by `/bin/create`, skew-
+  checked by both runtimes' `/bin/materialize` (newer = hard error;
+  tested)
+* **Multi-eventtype (typed interface)**: `eventtypes:` list in
+  kalf.yaml, one handler method per eventtype
+  (`com.acme.OrderCreated` -> `onOrderCreated`), dispatched on
+  `Ce-Type` (tested with two eventtypes end to end)
+* **Manifest + pruning**: both runtimes write `.kalfda/manifest` and
+  prune stale entries from the previous one before regenerating
+  (tested: stale entry pruned, pruned file not resurrected, user file
+  untouched)
+* **Idempotency**: tested via content-hash comparison of two
+  consecutive materializations
+
+`test-e2e.sh` covers: image builds, label round-trip, sandboxed
+`/bin/create`, two-part Containerfile composition, test target, full
+build, run + emit (both eventtypes), and the materialization
+invariants. `--with-quarkus` adds the quarkus-maven path (slower:
+maven).
+
+Not yet done (see plan below): fragment-version-conflict e2e for the
+Go variant of extension merging, `kalf`-CLI parity (byte-identical
+local vs cluster materialization - a kalf-cli concern), ignore-list
+enforcement of "nothing generated is ever committed" beyond the
+.gitignore.
+
+## Scope (original plan)
 
 Per runtime (both `go` and `quarkus-maven`):
 

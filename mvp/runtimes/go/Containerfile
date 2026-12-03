@@ -1,0 +1,38 @@
+# The go runtime toolkit image: materialization + build logic + the
+# managed framework sources (pinned deps), on top of the Go builder
+# image.
+#
+# Contract (what the imported Runtime CR describes):
+#   /bin/create      - write ONLY the user-owned files (kalf.yaml +
+#                      handler.go + handler_test.go), exactly once,
+#                      never overwritten
+#   /bin/materialize - regenerate all boilerplate into <src>/.kalfda/
+#                      and the generated root files; idempotent; writes
+#                      a manifest of runtime-owned paths (.kalfda/manifest)
+#                      and prunes stale entries from the previous one;
+#                      never touches user files
+#   /bin/build       - materialized tree in, $1/bin/function out (pure)
+#   /bin/test        - run the user's unit tests (go test), non-zero on
+#                      failure; exposed as the "test" stage
+FROM registry.access.redhat.com/hi/go:latest
+
+# OCI labels: the authoritative, machine-readable self-description of
+# this runtime (read via registry manifest / podman inspect - never by
+# executing the image). `kalfda-import` turns these into the Runtime CR.
+LABEL \
+  app.kalfda.org/type="runtime" \
+  app.kalfda.org/name="go" \
+  app.kalfda.org/stream="1.0" \
+  app.kalfda.org/default="true" \
+  app.kalfda.org/language="go" \
+  app.kalfda.org/interfaces="typed,cloudevents,http" \
+  app.kalfda.org/modes='[{"name":"http","native":"suite/proto-v1"}]' \
+  app.kalfda.org/kalf-yaml-schema-versions="kalfda.org/function/v1alpha1" \
+  app.kalfda.org/required-config='[{"name":"PORT","description":"http wrapper listen port (default 8080)"}]'
+
+COPY runtime-main/ /build/runtime-main/
+WORKDIR /build/runtime-main
+RUN go build -o /bin/materialize . && cp /bin/materialize /bin/create
+COPY build.sh /bin/build
+COPY test.sh /bin/test
+COPY files/ /opt/kalfda/runtime/
