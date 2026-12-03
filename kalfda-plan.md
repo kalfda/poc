@@ -312,8 +312,9 @@ language toolchain image (e.g. `registry.access.redhat.com/hi/go:latest`):
 * `/bin/create`  - initialize a new function directory: writes the initial
   *user-owned* files (`kalf.yaml` - recording its `apiVersion`, the
   runtime, the ordered extension list, the handler interface and the
-  eventtype list - and one handler
-  stub per eventtype, from runtime-owned templates). It must refuse to
+  eventtype list - and one
+  handler stub per eventtype, from runtime-owned templates, each with
+  its test stub - see "Testing" below). It must refuse to
   overwrite existing user files, and it
   deliberately does NOT materialize - materialization happens at build
   time (or via `kalf materialize`). This is what `kalf create` invokes.
@@ -362,6 +363,10 @@ language toolchain image (e.g. `registry.access.redhat.com/hi/go:latest`):
   materialization logic.
 * `/bin/build`   - expects a fully materialized source tree and produces a
   runnable artifact (e.g. `bin/function`).
+* `/bin/test`    - expects a fully materialized source tree, runs the
+  runtime's managed test runner against the user's tests, exits non-zero
+  on failure. Exposed as the `test` stage of the composed Containerfile
+  (see "Testing" below).
 
 The important property: all input images (the toolkit image, the final
 base image, and the extension images a function composes) are
@@ -659,7 +664,8 @@ With that, local development needs no separate code path:
 * `kalf create` = run `/bin/create`, which writes *only* the
   git-committable user-owned files: `kalf.yaml` - recording the selected
   runtime and ordered extension list, passed explicitly since the toolkit
-  cannot infer them from kalf.yaml alone - and a handler stub. It deliberately does NOT materialize:
+  cannot infer them from kalf.yaml alone - and a handler stub with its
+  test stub (see "Testing"). It deliberately does NOT materialize:
   this is exactly the file set the operator pushes to a newly provisioned
   git repository when seeding it via a `FunctionRequest` -
   nothing generated is ever committed, the tree is always re-materialized
@@ -716,7 +722,7 @@ does, it *cannot* touch the developer's tree. The run is additionally
 * **Copy out, validate, then place.** After the run, `kalf` copies the
   produced files out of the scratch dir, validates them - regular files
   only, no symlinks, no path escapes, only the expected shape
-  (`kalf.yaml` + handler stubs) - and only then writes them into the
+  (`kalf.yaml` + handler and test stubs) - and only then writes them into the
 target directory, with the CLI itself refusing to overwrite any
   existing path. The no-overwrite guarantee is tooling-enforced, not
   runtime-promised.
@@ -761,6 +767,76 @@ CRs specify extension images; kalf.yaml (in the function repository)
 specifies the runtime, the ordered extension list and the template
 configuration - never any image versions; each FunctionBuild records the
 resolved inputs it actually used.
+
+Testing
+-------
+
+(User-code testing was conspicuously absent from earlier revisions - and the
+platform owns the test story for the same reason it owns the dependency
+story: a function repo with managed dependencies but no managed test
+framework would push every user and every agent right back to choosing one.)
+
+The scope is *unit tests of user code*. Integration testing of runtimes is
+the mode conformance suite's business (see above) and never runs per
+function build; integration testing *around builds* is what gate labels
+are for (see FunctionDeployment) - unit tests in the build are the floor,
+gates certify above it.
+
+**`/bin/create` writes a test stub next to each handler stub** - the same
+once-only, refuse-to-overwrite ownership rule (so appending an eventtype
+to kalf.yaml means the user writes handler *and* test; a missing or
+deleted test is never an error - the stub is encouragement, not
+contract). The consequence is deliberate: the test framework is part of
+the runtime's managed dependency set (`go test`, JUnit 5 via the managed
+BOM, ...), so users and their agents never choose a test framework any
+more than they choose an HTTP server, and the CVE/dependency pitch
+extends to test dependencies for free.
+
+**Tests are a separate target, not a step inside `/bin/build`.**
+`/bin/build` stays pure: materialized tree in, runnable artifact out. The
+`test` stage is runtime-authored like the rest of the build part of the
+Containerfile (typically two lines - `FROM src AS test` /
+`RUN /bin/test /src`), following the same contract style as `src`:
+
+```
+kalf test    # podman build --target test of the composed Containerfile;
+             # the src stage (materialization) is layer-cached, so
+             # iterating on tests re-runs only what changed
+```
+
+Same principle as the `src` target: no separate code path, local and
+cluster run byte-identical test logic, and the runtime author writes no
+local-dev-specific logic.
+
+**Every managed build runs the tests, before push.** The PipelineRun
+builds the `test` target before the artifact target; a FunctionBuild is
+not `Succeeded` until its tests pass, and failed tests follow the
+existing deployment rule - the FunctionDeployment stays on the last
+successful build. This is what makes the rebuild fan-out
+self-protecting: a poisoned runtime or extension input that breaks user
+code *behaviorally* is invisible to digest comparison, and the fleet's
+own unit tests are the only automatic detector - the failure lands in
+the same place every other build failure does.
+
+Failed tests surface as a **`TestFailing`** condition on the Function,
+distinct from `BuildFailing`, because the triage differs:
+`BuildFailing` means the build machinery broke; `TestFailing` means code
+under test broke - and the interesting fleet-level case (same source
+revision, new input digests, newly failing tests) points at the input,
+not the user's code. (A distinct condition is exactly the
+at-a-glance mass-breakage signal the conditions list is curated for.)
+
+Two deliberate non-features:
+
+* **No skip knob.** Neither the operator's fan-out rebuilds nor implicit
+  deployments may skip tests - the fleet-protection property is the
+  point of running them. If iterating on build mechanics ever demands
+  it, the narrow honest shape is a `skipTests` flag on *user-created*
+  candidate builds only, never on operator-created ones; not MVP.
+* **No test-result aggregation.** Test output lives in the build logs
+  (`oc get pipelinerun -l kalfda.org/function=...`); the FunctionBuild
+  status carries pass/fail, not reports. Dashboards can be layered on
+  PipelineRun results later without touching the contract.
 
 Building function images on the cluster (Tekton)
 --------------------------------------------------
@@ -1302,6 +1378,14 @@ The two promotion styles have deliberately different standing:
   RBAC; the convention is that pipelines write it via server-side apply
   under a dedicated field manager, optionally with a
   `kalfda.org/promotion-reason` annotation for the audit trail).
+  `buildRef` is deliberately *not* gated on build state: pinning a
+  `TestFailing` (or even `BuildFailing`-adjacent) build is an explicit,
+  recorded decision - perhaps to debug the very failure - and blocking
+  it would take the escape hatch away exactly when it is needed. The
+  FunctionBuild's conditions are visible on the CR; the human or
+  pipeline doing the pinning's job is to look at them. (Selector rolls
+  are the opposite rule by design: they only ever pick `Succeeded`
+  builds - see below.)
 * `buildSelector` is *gated auto-roll* - a dev/test convenience where the
   deployment auto-rolls to the latest build of the branch that satisfies
   a set of **gate labels**. Independent test pipelines run against builds
@@ -1732,6 +1816,9 @@ Function status conditions (inventory)
 
 `BuildOutdated` (input digests stale), `BuildFailing` (rebuild against
 current runtime inputs is failing - see "Bad inputs" above),
+`TestFailing` (the build's unit tests are failing - see "Testing"
+above; same source revision plus new input digests plus newly failing
+tests points at a poisoned input),
 `ConfigurationInvalid` (kalf.yaml names a runtime/extension/eventtype
 that is missing or incompatible - see "Missing or invalid
 runtime/extension configuration" above),
