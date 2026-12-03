@@ -26,11 +26,11 @@ When creating a service whose purpose is to process some kind of events, develop
 
 The vision
 ==========
-A system that allows users or their agents to write just the "function" code. A vendor will provide a set of "runtimes", that are images with managed set of dependencies. The system would enable enterprises to build their own runtimes on top of the vendor-provided runtimes, adding their own set of managed libraries.
+A system that allows users or their agents to write just the "function" code. A vendor will provide a set of "runtimes", that are images with managed set of dependencies. The system would enable enterprises to ship their own runtimes (toolkit images derived from a vendor runtime) and their own *extensions* - data images adding managed libraries and eventtype templates - which each function composes for itself.
 
 A system will provide connections to external systems and event sources, managing credentials and enforcing rules about what service can connect to what. A tooling will generate boilerplate for specific types of event-processing functions. This system will be extensible, so an enterprise can manage their own type and event sources.
 
-A registry of available frameworks or event source types will be managed on the openshift cluster via CRDs.
+A registry of available runtimes, extensions, eventtypes and invocation modes will be managed on the openshift cluster via CRDs (imported from the images' OCI labels - see "Installing runtimes and extensions").
 
 The platform has four planes, each independently usable and extensible:
 
@@ -74,6 +74,15 @@ acme      vendor-go,vendor-java com.acme.*
 Shows versions of the vendor-provided runtimes, and Extensions - the
 vendor's `aws` extension and the company's own `acme` extension (both
 cluster-scoped CRDs on the cluster).
+
+(Runtime and extension references are `name:stream` - e.g.
+`vendor-go:2.1` - where the stream is a floating channel that tracks
+patch releases, *not* a pinned version, so "no explicit versions in
+function repos" still holds: a function on `vendor-go:2.1` picks up
+2.1.x patches automatically, and migrating to `:2.2` is an explicit
+kalf.yaml edit at the function owner's pace. A bare name resolves to
+the stream the CR marks as its default. kalf.yaml references runtimes
+and extensions with exactly this syntax.)
 
 ```
 $ oc get eventtypes.kalfda.org
@@ -262,7 +271,7 @@ composed with a function declaring a newer schema is a visible
 reasoning as the CRDs' own `apiVersion` - the most authoritative file in
 the system should not be the only artifact without one.)
 
-To build the function, the committed source code is always copied on top of the fresh runtime-materialized tree.
+To build the function, the committed source code is copied into the build and the fresh materialization is applied on top of it (the composed Containerfile's `src` stage: `COPY . /src/` then `RUN /bin/materialize /src`) - a function is never built from its committed sources alone.
 
 To develop the functions locally, a CLI tool `kalf` can be used to materialize the tree locally on a checked-out function source (using the kalf.yaml to know which runtime and template config to use)
 
@@ -430,11 +439,11 @@ CR, the Extension CRs and kalf.yaml's ordered extension list):
 
 ```
 ARG toolkit        # from the Runtime CR
-ARG ext_1          # one per extension, from kalf.yaml's ordered list
-ARG ext_2
+ARG ext_aws        # one per extension, named after it, from kalf.yaml's
+ARG ext_acme       # ordered list
 
-FROM ${ext_1} AS ext_1
-FROM ${ext_2} AS ext_2
+FROM ${ext_aws} AS ext_aws
+FROM ${ext_acme} AS ext_acme
 
 FROM ${toolkit} AS src
 COPY . /src/
@@ -442,16 +451,18 @@ COPY . /src/
 # /bin/materialize runs, so it can merge their dependency fragments
 # into the generated pom.xml - and so the "src" target (below) yields
 # a complete, IDE-ready tree.
-COPY --from=ext_1 /opt/kalfda /src/.kalfda/managed/1-aws
-COPY --from=ext_2 /opt/kalfda /src/.kalfda/managed/2-acme
+COPY --from=ext_aws /opt/kalfda /src/.kalfda/managed/1-aws
+COPY --from=ext_acme /opt/kalfda /src/.kalfda/managed/2-acme
 RUN /bin/materialize /src
 
 # ... the runtime's build Containerfile is concatenated here
 ```
 
-Image inputs are referenced by *name*, never by position, and input
-names must be valid ARG identifiers (e.g. `ext_1`/`lib_messaging`, not
-`lib-messaging` - Containerfile ARG names cannot contain hyphens).
+Image inputs are referenced by *name*, never by position (extension
+inputs are named after the extension, e.g. `ext_aws`), and input
+names must be valid ARG identifiers (e.g. `ext_aws`/`lib_messaging`,
+not `lib-messaging` - Containerfile ARG names cannot contain hyphens;
+the same rule is why the managed dir is `1-aws`, not `1-aws-lib`).
 
 This guarantees consistency: materialization is a necessary part of every
 build (a function is *never* built from its committed sources alone, but
@@ -571,7 +582,7 @@ Installing runtimes and extensions: image labels + import
 ----------------------------------------------------------
 
 The facts a Runtime or Extension CR carries (name, language, supported
-eventtypes/interfaces/triggers, fragment and kalf.yaml schema versions,
+eventtypes/interfaces/modes, fragment and kalf.yaml schema versions,
 compatibility lists, the runtime's named input images and build
 Containerfile) have exactly one authoritative home: **OCI image labels**
 on the toolkit/extension image. They travel with the artifact they
@@ -1078,8 +1089,8 @@ and its deployments.)
 **`Function`** - the logical function. Its spec is minimal: just the
 repository reference (RepositoryClaim or existing URL). Everything
 materialization-related is read from kalf.yaml in the repo and reflected
-into Function.status (observed runtime, interface, eventtypes, source
-revision) -
+into Function.status (observed runtime, observed extensions, interface,
+eventtypes, source revision) -
 Flux-style, single source of truth.
 
 **`FunctionRequest`** - a one-shot, declarative "create this function for
@@ -1476,10 +1487,9 @@ event-ness of a payload is the EventType/handler-interface business, not
 the invocation mode's. This also removes the near-collision with
 Tekton's Triggers - "kalfda Trigger" no
 longer needs disambiguation in mixed contexts, since the cluster-scoped
-vocabulary no longer mentions triggers at all. (The build webhook is
+vocabulary no longer mentions triggers at all. The build webhook is
 operator-served anyway - see "Build triggers" - so not even the
 webhook path mixes the two vocabularies.)
-
 Trigger
 -------
 
