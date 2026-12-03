@@ -20,9 +20,11 @@
 * `run` — `podman run` with `--env`/`--env-file`/port flags
   (configuration as flags, never read from the cluster)
 * `emit` — CloudEvents envelope POST (binary mode, Ce-* headers)
-* **Catalog**: runtime/extension facts from a local directory
-  (`KALF_CATALOG`, defaults to `../runtimes`) — the offline cache;
-  build-time extension/runtime compatibility validation included.
+* **Catalog**: runtime/extension facts from a local directory — the
+  offline cache. Default location `~/.kalf/catalogs` (populated by
+  `../runtimes/install-catalog.sh`), with a development fallback to the
+  repo's own `mvp/runtimes` tree; override with `KALF_CATALOG`.
+  Build-time extension/runtime compatibility validation included.
   Cluster CR fetching via kubeconfig is the TODO (the seam is
   `load_runtime`/`load_extension`)
 

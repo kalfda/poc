@@ -8,6 +8,9 @@ the MVP hardening from the plan:
 * **Labels**: full `app.kalfda.org/*` set on both toolkits and both
   extensions (`extensions/{acme,aws}`); round-tripped through
   `kalfda-import` in the e2e test
+* **Catalog install**: `install-catalog.sh` copies the runtime.yaml /
+  extension.yaml facts into `~/.kalf/catalogs` (the `kalf` CLI's
+  default catalog location; optional DEST argument for testing)
 * **kalf.yaml schema**: `apiVersion` written by `/bin/create`, skew-
   checked by both runtimes' `/bin/materialize` (newer = hard error;
   tested)

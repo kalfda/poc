@@ -7,7 +7,8 @@ cd "$(dirname "$0")"
 
 WORK="$(mktemp -d /tmp/kalfda-cli-e2e.XXXXXX)"
 trap 'podman rm -f kalfda-cli-fn >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
-export KALF_CATALOG="$PWD/../runtimes"
+RUNTIMES_DIR="$PWD/../runtimes"
+export KALF_CATALOG="$RUNTIMES_DIR"
 
 step() { printf '\n=== %s\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -98,6 +99,21 @@ podman run --rm -d --name kalfda-cli-fn -p 18080:8080 -e PORT=8080 order-process
 sleep 1
 curl -sS -o /dev/null http://localhost:18080/ || fail "--env run unreachable"
 podman rm -f kalfda-cli-fn >/dev/null
+
+step "default catalog: ~/.kalf/catalogs (install-catalog.sh)"
+rm -rf "$WORK/home"
+mkdir -p "$WORK/home"
+HOME="$WORK/home" "$RUNTIMES_DIR/install-catalog.sh" >/dev/null
+[ -f "$WORK/home/.kalf/catalogs/go/runtime.yaml" ] || fail "install-catalog.sh did not install"
+[ -f "$WORK/home/.kalf/catalogs/extensions/aws/extension.yaml" ] || fail "extension not installed"
+# with KALF_CATALOG unset and HOME overridden, kalf must RESOLVE the
+# default catalog (checked via the unknown-runtime error path, which
+# happens before any podman call - overriding HOME would point podman
+# at a different storage root)
+(unset KALF_CATALOG; HOME="$WORK/home" "$KALF" create --runtime bogus \
+    default-cat 2>"$WORK/cat.err") && fail "expected unknown-runtime error"
+grep -q "$WORK/home/.kalf/catalogs/bogus/runtime.yaml" "$WORK/cat.err" \
+    || fail "default catalog not used: $(cat "$WORK/cat.err")"
 
 echo
 echo "ALL KALF-CLI E2E CHECKS PASSED"

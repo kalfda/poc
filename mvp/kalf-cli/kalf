@@ -33,9 +33,14 @@ set -euo pipefail
 
 LIB_DIR="$(cd "$(dirname "$(realpath "$0")")" && pwd)"
 
-# The catalog: where runtime/extension facts come from (offline cache).
-# Override with KALF_CATALOG or --catalog.
-CATALOG="${KALF_CATALOG:-$LIB_DIR/../runtimes}"
+# The catalog: where runtime/extension facts come from (the offline
+# cache). Default: ~/.kalf/catalogs (populated by the runtimes
+# component's install-catalog.sh). Override with KALF_CATALOG.
+# Development fallback: the repo's own mvp/runtimes tree.
+CATALOG="${KALF_CATALOG:-$HOME/.kalf/catalogs}"
+if [ ! -d "$CATALOG" ] && [ -d "$LIB_DIR/../runtimes" ]; then
+    CATALOG="$LIB_DIR/../runtimes"
+fi
 
 usage() {
     sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'
@@ -193,7 +198,8 @@ cmd_create() {
         esac
     done
     [ -n "$name" ] || name="$(basename "$(pwd)")"
-    local target; target="$(pwd)/$name"
+    local target="$name"
+    case "$name" in /*) ;; *) target="$(pwd)/$name" ;; esac
     [ -e "$target" ] && die "$target already exists"
 
     # fail fast on unknown runtime / incompatible extensions
