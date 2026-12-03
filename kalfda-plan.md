@@ -34,7 +34,7 @@ A registry of available runtimes, extensions, eventtypes and invocation modes wi
 
 The platform has four planes, each independently usable and extensible:
 
-* **Build** - runtimes, materialization, Tekton builds (the core of this document; PoC: materialization-poc/)
+* **Build** - runtimes, materialization, Tekton builds (the core of this document; PoC: materialization-poc/, the `build.kalfda.org` API group)
 * **Git** - provisioning of function repositories (PoC: git-poc/, the `git.kalfda.org` API group)
 * **Serving & event delivery** - running functions, scaling them (including to zero), delivering events to them (KEDA, Triggers - see "Serving and event delivery" below)
 * **Credentials & policy** - who may consume what (the `Credential` CR seam; the admin tooling that creates IAM roles / Kafka users on top of it is out of scope)
@@ -57,14 +57,14 @@ A developer wants to implement a function (running on an in-house openshift clus
 
 First let's check what function runtimes are available on the cluster
 ```
-$ oc get runtimes.kalfda.org
+$ oc get runtimes.build.kalfda.org
 NAME            LANGUAGE   STREAM   DEFAULT
 vendor-go-2-0   go         2.0
 vendor-go-2-1   go         2.1      true
 vendor-java-2-0 java      2.0      true
 ...
 
-$ oc get extensions.kalfda.org
+$ oc get extensions.build.kalfda.org
 NAME       RUNTIMES               EVENTTYPES
 aws-1-0    vendor-go,vendor-java com.amazonaws.s3.*
 acme-1-2   vendor-go,vendor-java com.acme.*
@@ -216,8 +216,8 @@ metadata:
   name: foo_processor
   namespace: foobar
 ---
-apiVersion: kalfda.org/v1alpha1
-kind: Function
+apiVersion: build.kalfda.org/v1alpha1
+kind: BuildSource
 metadata:
   name: foo_processor
   namespace: foobar
@@ -225,6 +225,8 @@ spec:
   repository:
     repositoryClaimRef:
       name: foo_processor
+    # branch: main               # optional identity branch; unset = the
+                                 # repository's observed default branch
 ---
 apiVersion: kalfda.org/v1alpha1
 kind: Trigger
@@ -245,9 +247,9 @@ Which instructs the operator to setup a git repository (may eventually
 support various backends; note the separate `git.kalfda.org` API group -
 git provisioning is an independent operator, PoC'd separately in git-poc/), perhaps there may be a SourceRepositoryClaimConfiguration or something that would allow users to upload their own gpg public key in advance for all their future repository claims, so the provisioned repositories can be pulled by their key.)
 
-Once provisioned, the Function status gets updated with the repository claim reference (including the Repository's observed `defaultBranch` - the bare repo's HEAD - which the seeded FunctionDeployment's selector builds and tracks - see the FunctionDeployment section: the operator seeds an explicit, user-patchable deployment), so the user can see the git clone URL in the Function.
+Once provisioned, the BuildSource status gets updated with the repository claim reference (including the Repository's observed `defaultBranch` - the bare repo's HEAD - which the seeded Function's selector builds and tracks - see the Function section: the operator seeds an explicit, user-patchable Function), so the user can see the git clone URL in the BuildSource.
 
-A Function CR can also be created with an existing git repository 
+A BuildSource CR can also be created with an existing git repository 
 ```
   repository:
     url: ...
@@ -255,7 +257,7 @@ A Function CR can also be created with an existing git repository
       name: ...
 ``` 
 
-Note what the Function spec does *not* contain: no runtime, no
+Note what the BuildSource spec does *not* contain: no runtime, no
 extensions, no handler
 interface, no eventtypes, no template configuration, not even a
 create-time "seed". That lives in
@@ -263,16 +265,16 @@ kalf.yaml, in the repository - see the authority rule below. There are
 two ways a new function comes into existence:
 
 * the local flow: `kalf create` writes kalf.yaml + handler stub, the user
-  pushes to a (claimed) repository, and a Function CR pointing at the
+  pushes to a (claimed) repository, and a BuildSource CR pointing at the
   repository is applied (as above);
-* the console/one-click flow: a `FunctionRequest` CR (see "Function
+* the console/one-click flow: a `FunctionRequest` CR (see "The function
   lifecycle") does all of it server-side.
 
 The materialization and building process:
 
 The core principle is that the committed source code of a function never contains any explicit versions (no go.mods, pom.xmls ...) and no boilerplate code (e.g. the http server bits). The source code contains a kalf.yaml, which is the *single source of truth* for everything that affects materialization: the runtime reference, the ordered list of extensions, the handler interface, the list of eventtypes (the template configuration), and the function author's own required-config declarations (see "Required configuration" - declarations only, never values).
 
-Authority rule: kalf.yaml is authoritative *because it travels with the code that is actually built* - there is no second copy to disagree with. The operator reads kalf.yaml from the repository and reflects it into the Function CR status (observed runtime, observed extensions, observed interface, observed eventtypes, observed source revision, and the function's effective config contract - see "Required configuration"), Flux-style. Changing the runtime, extensions, interface or eventtypes means editing kalf.yaml and pushing; the platform follows the repo. Per-build and per-deployment overrides (if ever needed) belong to FunctionBuild and FunctionDeployment respectively - never to the Function CR. Everything that must not trigger a rebuild (concrete source binding, delivery options, credentials) lives in the Trigger, outside the repo entirely.
+Authority rule: kalf.yaml is authoritative *because it travels with the code that is actually built* - there is no second copy to disagree with. The operator reads kalf.yaml from the repository and reflects it into the BuildSource CR status (observed runtime, observed extensions, observed interface, observed eventtypes, observed source revision, and the function's effective config contract - see "Required configuration"), Flux-style. Changing the runtime, extensions, interface or eventtypes means editing kalf.yaml and pushing; the platform follows the repo. Per-build and per-deployment overrides (if ever needed) belong to Build and Function respectively - never to the BuildSource CR. Everything that must not trigger a rebuild (concrete source binding, delivery options, credentials) lives in the Trigger, outside the repo entirely.
 
 kalf.yaml is parsed by three consumers that version independently of each
 other - the operator, the runtime's `/bin/materialize`, and the `kalf`
@@ -325,7 +327,7 @@ How the materialization and building really works
 (The core of this has been validated as a proof-of-concept using only local
 podman and Containerfiles - see materialization-poc/ in this repository. It 
 needs no operator, no CRDs and no cluster, and the design below maps 1:1
-onto what the Runtime and FunctionBuild CRs would eventually carry.)
+onto what the Runtime and Build CRs would eventually carry.)
 
 A runtime's *toolkit image* is an image with a small contract: a set of
 well-known entry points, built on top of a
@@ -395,8 +397,8 @@ The important property: all input images (the toolkit image, the final
 base image, and the extension images a function composes) are
 *platform-owned* state - declared in the Runtime and Extension CRs,
 resolved to digests by the platform - exactly like dependency versions.
-Functions never record them - not in `kalf.yaml` (which names extensions,
-never images), not in the Function CR spec. A security update is therefore
+BuildSources never record them - not in `kalf.yaml` (which names extensions,
+never images), not in the BuildSource CR spec. A security update is therefore
 always just: rebuild whichever runtime or extension input image changed
 (which picks up fresh toolchain/base images and fresh pinned
 dependencies) and rebuild the functions. No function repository ever
@@ -644,7 +646,7 @@ scenario above), everything label-imported in `spec`, everything
 operational in `status`:
 
 ```
-apiVersion: kalfda.org/v1alpha1
+apiVersion: build.kalfda.org/v1alpha1
 kind: Runtime
 metadata:
   name: vendor-go-2-1            # the reference `vendor-go:2.1`
@@ -696,7 +698,7 @@ status:
 ```
 
 ```
-apiVersion: kalfda.org/v1alpha1
+apiVersion: build.kalfda.org/v1alpha1
 kind: Extension
 metadata:
   name: aws-1-0                  # the reference `aws:1.0`
@@ -733,7 +735,7 @@ cluster-side anchor rather than becoming a mere cache - is exactly the
 operational state that must not live in a registry:
 
 * `status.resolvedImages` - the tag-to-digest resolution record that the
-  rebuild rule, build reproducibility and FunctionBuild provenance anchor
+  rebuild rule, build reproducibility and Build provenance anchor
   on;
 * the last-N input history ("the last good digest is a lookup"),
   `rebuildPolicy: paused`, and digest pinning as the rollback mechanism
@@ -891,7 +893,7 @@ On the cluster, the same contract maps onto the CRs: the Runtime CR
 specifies the toolkit/base images and the build Containerfile; Extension
 CRs specify extension images; kalf.yaml (in the function repository)
 specifies the runtime, the ordered extension list and the template
-configuration - never any image versions; each FunctionBuild records the
+configuration - never any image versions; each Build records the
 resolved inputs it actually used.
 
 Local execution: `kalf run` and `kalf emit`
@@ -920,7 +922,7 @@ kalf emit --eventtype com.acme.OrderCreated [--file payload.json] \
 * `kalf emit` exercises the `typed` and `cloudevents` interfaces (named
 eventtypes arrive in the envelope, `type:` set to the eventtype name);
   `http`-interface functions see the raw exchange - plain `curl`.
-* Configuration follows the FunctionDeployment's shape as flags
+* Configuration follows the Function's shape as flags
   (`--env KEY=VAL`, `--env-file .env.local`) - deliberately never read
   from the cluster (a developer laptop has no business reading the
   cluster's credentials; see "Credentials and policy"). On first run it
@@ -962,7 +964,7 @@ framework would push every user and every agent right back to choosing one.)
 The scope is *unit tests of user code*. Integration testing of runtimes is
 the mode conformance suite's business (see above) and never runs per
 function build; integration testing *around builds* is what gate labels
-are for (see FunctionDeployment) - unit tests in the build are the floor,
+are for (see Function) - unit tests in the build are the floor,
 gates certify above it.
 
 **`/bin/create` writes a test stub next to each handler stub** - the same
@@ -992,16 +994,16 @@ cluster run byte-identical test logic, and the runtime author writes no
 local-dev-specific logic.
 
 **Every managed build runs the tests, before push.** The PipelineRun
-builds the `test` target before the artifact target; a FunctionBuild is
+builds the `test` target before the artifact target; a Build is
 not `Succeeded` until its tests pass, and failed tests follow the
-existing deployment rule - the FunctionDeployment stays on the last
+existing deployment rule - the Function stays on the last
 successful build. This is what makes the rebuild fan-out
 self-protecting: a poisoned runtime or extension input that breaks user
 code *behaviorally* is invisible to digest comparison, and the fleet's
 own unit tests are the only automatic detector - the failure lands in
 the same place every other build failure does.
 
-Failed tests surface as a **`TestFailing`** condition on the Function,
+Failed tests surface as a **`TestFailing`** condition on the BuildSource,
 distinct from `BuildFailing`, because the triage differs:
 `BuildFailing` means the build machinery broke; `TestFailing` means code
 under test broke - and the interesting fleet-level case (same source
@@ -1012,13 +1014,13 @@ at-a-glance mass-breakage signal the conditions list is curated for.)
 Two deliberate non-features:
 
 * **No skip knob.** Neither the operator's fan-out rebuilds nor seeded
-  deployments may skip tests - the fleet-protection property (see
+  seeded Functions may skip tests - the fleet-protection property (see
   above) is the point of running them. If iterating on build mechanics
   ever demands it, the narrow honest shape is a `skipTests` flag on
   *user-created* candidate builds only, never on operator-created
   ones; not MVP.
 * **No test-result aggregation.** Test output lives in the build logs
-  (`oc get pipelinerun -l kalfda.org/function=...`); the FunctionBuild
+  (`oc get pipelinerun -l build.kalfda.org/source=...`); the Build
   status carries pass/fail, not reports. Dashboards can be layered on
   PipelineRun results later without touching the contract.
 
@@ -1031,7 +1033,7 @@ Tekton resources directly.
 
 The operator ships one cluster-installed Pipeline and its Tasks
 (`git-clone`, a buildah task building the composed Containerfile, a push
-task). For each FunctionBuild, the operator emits a PipelineRun.
+task). For each Build, the operator emits a PipelineRun.
 The Containerfile is composed at PipelineRun-creation time - the
 platform-rendered materialization preamble (from the Runtime CR, the
 Extension CRs and kalf.yaml's ordered extension list) concatenated with
@@ -1039,7 +1041,7 @@ the runtime's build Containerfile - and written into the shared build
 workspace as an explicit step of the PipelineRun; the buildah task
 then builds it with one `--build-arg` per named image input. Per run:
 
-* The Function controller resolves the runtime's and the function's
+* The BuildSource controller resolves the runtime's and the function's
   extensions' image inputs, resolves each tag to a *digest* at
   PipelineRun-creation time, and pins the PipelineRun parameters to those
   digests. Tags (e.g. `:latest`, `:2.1`) never float inside the build
@@ -1050,19 +1052,19 @@ then builds it with one `--build-arg` per named image input. Per run:
   per named image input).
 * The push step pushes to the configured registry (see below) with an
   immutable tag (e.g. `:<git-sha>` or `:<pipeline-run-name>`); there is no
-  floating tag - FunctionDeployments reference builds by digest, and old
-  tags are reclaimed by FunctionBuild garbage collection (see "Function
-  lifecycle"). The push step reports the resulting image digest as a
+  floating tag - Functions reference builds by digest, and old
+  tags are reclaimed by Build garbage collection (see "The
+  function lifecycle"). The push step reports the resulting image digest as a
   Tekton result.
 * The operator watches the PipelineRun and copies the results into the
-  FunctionBuild CR status. Users get logs and status for free via
-  `oc get pipelinerun -l kalfda.org/function=...`. On completion
+  Build CR status. Users get logs and status for free via
+  `oc get pipelinerun -l build.kalfda.org/source=...`. On completion
   (success or failure) the operator also emits a Kubernetes **Event** on
-  the FunctionBuild (`BuildSucceeded` / `BuildFailed`, carrying the
+  the Build (`BuildSucceeded` / `BuildFailed`, carrying the
   function, source revision and image digest): humans get `oc describe`
   timelines for free, and gate pipelines get cheap trigger plumbing - a
   Tekton EventListener can watch Events instead of maintaining a
-  FunctionBuild watch (see "Integration/e2e testing: gate pipelines").
+  Build watch (see "Integration/e2e testing: gate pipelines").
 * Dependency caches (go module cache, maven `~/.m2`, ...) are shared via
   Tekton workspaces backed by PVCs, so repeated builds are fast.
 * Build concurrency is bounded by Tekton's concurrency limits; mass
@@ -1082,7 +1084,7 @@ sooner):
   ImageStream tag updates (where inputs are imported as ImageStreams)
   and registry webhooks (where offered) drive resolution immediately;
   periodic polling is the backstop for refs with no event source,
-  defaulting to 15 minutes; and a Function reconcile may request a
+  defaulting to 15 minutes; and a BuildSource reconcile may request a
   fresh resolution on demand, rate-limited per CR (e.g. at most once a
   minute) so reconciles right after a tag move do not wait for the poll.
   Mass-rebuild pacing (below) already batches fan-out, so a resolver
@@ -1090,7 +1092,7 @@ sooner):
   stampede. The invariant that makes the cadence safe to leave tunable:
   *staleness of `status.resolvedImages` only delays rebuild detection -
   it never affects build correctness*, because every PipelineRun
-  resolves tags to digests fresh at creation time and FunctionBuild
+  resolves tags to digests fresh at creation time and Build
   records what was actually pulled. A stale resolver cannot produce a
   wrong build, only a late one. Resolved input status looks like:
 
@@ -1106,12 +1108,12 @@ Extension/aws status:
   resolvedImage: vendor.example/kalfda-java-aws-ext@sha256:def...
 ```
 
-* Each FunctionBuild CR records the digests actually used for that build
+* Each Build CR records the digests actually used for that build
   (operator-written build provenance - never user input):
 
 ```
-FunctionBuild/foo_processor-8f2ab status:
-  functionRef: foo_processor
+Build/foo_processor-8f2ab status:
+  sourceRef: foo_processor
   sourceRevision:
     sha: abc123...
     kalf:                       # kalf.yaml as observed at build time
@@ -1133,23 +1135,23 @@ FunctionBuild/foo_processor-8f2ab status:
 
 * Reconcile rule: **rebuild iff the resolved input digests of the
   function's runtime *or of any of its kalf.yaml-declared extensions*
-  differ from the inputs of the Function's latest successful build on
+  differ from the inputs of the BuildSource's latest successful build on
   that source revision**
   (or the source revision changed). This is the CVE/mass-rebuild story:
   when any single input image is updated (e.g. the `aws` extension team
-  ships a patched dependency set, or a new OpenJDK base), every Function
+  ships a patched dependency set, or a new OpenJDK base), every BuildSource
   built with it is automatically identified
-  as outdated and a new FunctionBuild is created. Note that an extension
+  as outdated and a new Build is created. Note that an extension
   update fans out only to the functions that actually use it - a
   consequence of extensions being function-selected. During such mass
-  rebuilds, Functions surface a `BuildOutdated` condition so users can see
+  rebuilds, BuildSources surface a `BuildOutdated` condition so users can see
   *why* their function is being rebuilt.
-* Failed builds never roll any FunctionDeployment (seeded or
+* Failed builds never roll any Function (seeded or
   user-created): it stays on
-  the Function's latest *successful* build. When a new runtime input
+  the BuildSource's latest *successful* build. When a new runtime input
   breaks functions (template drift, schema skew, behavioral
   incompatibility), the failure signal is a distinct `BuildFailing`
-  condition on the Function - *outdated* means healthy-but-stale,
+  condition on the BuildSource - *outdated* means healthy-but-stale,
   *failing* means the new inputs broke the rebuild - so operators can
   tell a mass rebuild in progress from a mass breakage at a glance.
 
@@ -1165,8 +1167,8 @@ scariest operation in the system, so the recovery paths are explicit:
   the poisoned input back to its last good digest:
 
 ```
-# find the last good input set - it is in the FunctionBuilds
-oc get functionbuilds -l kalfda.org/function=foo_processor \
+# find the last good input set - it is in the Builds
+oc get builds -l build.kalfda.org/source=foo_processor \
    -o jsonpath='{range .items[*]}{.status.inputs}{"\n"}{end}'
 
 # pin the poisoned input back (runtime or extension - wherever it lives;
@@ -1177,22 +1179,22 @@ oc patch runtime vendor-java-2-0 --type merge -p '{"spec":{"inputs":[{"name":"ba
 
   Every function whose latest successful build used exactly that digest
   is instantly *current* - zero rebuilds, deployment untouched,
-  `BuildOutdated` clears. Functions that already rebuilt on the bad digest
+  `BuildOutdated` clears. BuildSources that already rebuilt on the bad digest
   get rebuilt *back* (correct, but a second mass rebuild - the same
   pacing/batching applies). No special "rollback mode" exists anywhere:
   the reconcile rule is declarative, so reverting is just setting the
   desired state back.
 * **Input history is recorded.** The resolver keeps the last N resolved
   input sets in the Runtime / Extension CR status, so "the last good
-digest" is a lookup, not archaeology (the FunctionBuild provenance is the
+digest" is a lookup, not archaeology (the Build provenance is the
 fallback).
 * **Rebuild pause.** A `spec.rebuildPolicy: paused` on the Runtime (or
   Extension) halts the
   fan-out while triaging - otherwise an un-pinned, still-bad input
   keeps re-poisoning the fleet on every resolve.
-* **Per-function escape hatch (bridging only).** A FunctionBuild can pin
-  input overrides (see its spec) for a function that cannot tolerate the
-  new inputs yet. The Function honestly stays `BuildOutdated` - this
+* **Per-source escape hatch (bridging only).** A Build can pin
+  input overrides (see its spec) for a source that cannot tolerate the
+  new inputs yet. The BuildSource honestly stays `BuildOutdated` - this
   fights the platform's grain and is a bridge, not a policy.
 * **Proactive guidance for runtime and extension owners: ship versions
   as new images and new stream tags, never mutate a shared
@@ -1203,8 +1205,8 @@ fallback).
   already isolates them, and rollback becomes a GitOps-level revert of
   the Runtime CR change. Pinning is the reactive path; this is the
   preventive one.
-* The FunctionDeployment references the built image by *digest*, so the
-  FunctionBuild CR doubles as a provenance record: one can always tell
+* The Function references the built image by *digest*, so the
+  Build CR doubles as a provenance record: one can always tell
   which exact input images a running function was built from.
 
 (Digest equality is the pragmatic 80% of provenance; full attestation
@@ -1222,13 +1224,13 @@ schema version) the runtime - with the function's composed extensions -
 does not support. None of these are code problems, and none of them are
 the rebuild machinery's business, so they get their own signal:
 
-* the Function surfaces a **`ConfigurationInvalid`** condition, naming
+* the BuildSource surfaces a **`ConfigurationInvalid`** condition, naming
   the exact problem ("runtime `vendor-go` not found", "extension `aws`
   does not support runtime `quarkus-maven`", "eventtype
   `com.acme.OrderCreated` not provided by `vendor-go` or its composed
   extensions"), distinct from `BuildFailing` - the operator can tell a
   mass code breakage from a runtime uninstall at a glance;
-* an existing FunctionDeployment **keeps running** on its last
+* an existing Function **keeps running** on its last
   successful build - a missing runtime blocks new builds, it never
   stops a running workload (same rule as failed builds); the condition
   is the remedy pointer, not a demolition order;
@@ -1236,10 +1238,10 @@ the rebuild machinery's business, so they get their own signal:
   blocking deletion while dependents exist - dependency checks at
   deletion time are a scalability trap (every runtime uninstall would
   have to scan the fleet), and a blocked deletion would make the cure
-  (removing a bad runtime) harder than the disease. `oc get functions
+  (removing a bad runtime) harder than the disease. `oc get buildsources
   -o jsonpath=... | grep ConfigurationInvalid` (or a simple label
   selector the operator maintains) is the "who is affected" lookup;
-* the operator *may* create FunctionBuilds for a `ConfigurationInvalid`
+* the operator *may* create Builds for a `ConfigurationInvalid`
   function and let them fail fast in validation, so the failure shows up
   in the same place as every other build failure - but the condition is
   the authoritative state, set before any build is attempted.
@@ -1247,27 +1249,27 @@ the rebuild machinery's business, so they get their own signal:
 Build triggers
 ~~~~~~~~~~~~~~
 
-Who creates a FunctionBuild, and why (make this explicit, because push
+Who creates a Build, and why (make this explicit, because push
 handling depends on it):
 
-* **The Function controller (operator)** - for push-driven builds of
-  *tracked branches* (below) and for runtime/extension-input rebuild
+* **The BuildSource controller (operator)** - for push-driven builds of
+  *identity branches* (below) and for runtime/extension-input rebuild
   fan-out.
-* **Users/CI directly** - candidate builds: a FunctionBuild with
+* **Users/CI directly** - candidate builds: a Build with
   `source.ref: feature-x`, PR builds, pinned-input test builds. Applying
   the CR *is* the API; no push automation is involved.
 * **Manual** - `oc annotate function/foo_processor kalfda.org/rebuild=true`
   (or a `kalf build --remote` convenience command).
 
 **Git push: the webhook triggers reconciliation; it never creates
-FunctionBuilds.** The in-cluster git server (see git-poc) posts to an
+Builds.** The in-cluster git server (see git-poc) posts to an
 operator-served webhook endpoint (not to a Tekton EventListener applying
 CRs from a TriggerTemplate): branch-filtering and coalescing decisions
 belong in the operator, where conditions and reconciliation already
 live, not in Tekton-internal config - and webhooks are, deliberately,
 only an optimization to trigger reconciliation sooner (the same
 philosophy as the rebuild rule). Tekton stays dumb: it only ever runs
-PipelineRuns for FunctionBuilds that already exist.
+PipelineRuns for Builds that already exist.
 
 **Webhook trust: an optimization, so it is treated like one.** The
 endpoint authenticates the git server (a shared secret or
@@ -1282,45 +1284,49 @@ may push to the repositories - the git server's own access control -
 is the git plane's business (see git-poc/), deliberately not restated
 here.
 
-**Which branches build: derived from the deployments, not configured.**
-A `buildSelector` names a branch; the union of live selectors across a
-Function's deployments *is* the set of branches worth building:
+**Which branches build: the identity branch, and nothing else.**
+A BuildSource builds its identity branch (declared
+`spec.repository.branch`, or the observed repo default when unset):
 
-* a push to a branch some deployment's selector tracks -> the operator
-  creates (or supersedes) a FunctionBuild for that exact SHA;
-* a push to an untracked branch -> nothing; candidate builds of
-  untracked branches are the users/CI flow above;
-* creating a deployment that selects a new branch starts building it;
-  deleting the last deployment that tracked a branch stops. One
-  declaration drives both build-tracking and deploy-tracking - you build
-  what you deploy - and there is no separate policy knob to drift.
-* `buildRef`-pinned deployments (the promotion mechanism) contribute
-  nothing to push-triggered builds - a pinned deployment is explicitly
+* a push to the identity branch -> the operator creates (or supersedes)
+  a Build for that exact SHA;
+* a push to any other branch -> nothing; candidate builds of other
+  refs are the users/CI flow above (a Build with `source.ref:
+  feature-x`), and sustained feature work is a separate ephemeral
+  BuildSource (see "The identity branch");
+* `buildRef`-pinned Functions (the promotion mechanism) contribute
+  nothing to push-triggered builds - a pinned Function is explicitly
   not tracking.
 
-The seeded FunctionDeployment's selector uses the *repo's
-default branch*, observed - the git plane's Repository status reports
-`defaultBranch` (the bare repo's HEAD), reflected into Function status
-Flux-style like the rest of the observed state. No spec field anywhere;
-additional user-created deployments select any branch via
-`buildSelector.branch`.
+There is deliberately no `branch` in `buildSelector`: the selector
+auto-rolls through the source's identity branch only, so "which branch
+builds" has exactly one home (the BuildSource) and no precedence
+question to drift. The shape this gives up - deploying a feature
+branch *of the same source* alongside its mainline, sharing config
+and trigger topology - is served by the ephemeral-BuildSource pattern
+instead, at the cost of re-declared wiring; if that proves a common
+workflow rather than a phase-2 hypothetical, `buildSelector.branch`
+is the additive extension point. (Canary *within* a branch is
+unaffected: two Functions of one BuildSource with different
+`buildRef`s plus a traffic split.)
 
-**Coalescing (rapid push loops).** The operator tracks, per (function,
-branch), the desired revision - the latest pushed SHA. Reconcile rule:
+**Coalescing (rapid push loops).** The operator tracks, per
+BuildSource, the desired revision - the latest pushed SHA of its
+identity branch. Reconcile rule:
 
-* if the newest build for that branch is already exactly that SHA (any
+* if the newest build for the source is already exactly that SHA (any
   state), do nothing;
-* if a build for that branch is in flight for an older SHA, let it
-  finish (no cancellation churn) and queue the newer SHA - at most one
-  pending build per (function, branch) exists at a time, so a push loop
-  produces one build of the final SHA, not N PipelineRuns;
-* a build is only *wanted* while its branch is tracked; in-flight builds
-  of a branch that stopped being tracked are left to complete (their
-  images are immutable-tagged and GC-able), but no new ones are created.
+* if a build is in flight for an older SHA, let it finish (no
+  cancellation churn) and queue the newer SHA - at most one pending
+  build per source exists at a time, so a push loop produces one build
+  of the final SHA, not N PipelineRuns;
+* a build is only *wanted* while its source exists; in-flight builds
+  of a deleted source are left to complete (their images are
+  immutable-tagged and GC-able), but no new ones are created.
 
 * Runtime input change: detected by the resolver controller via the
-  digest comparison above; the operator fans out new FunctionBuilds for
-  all Functions whose inputs are stale. (This borrows the idea of OpenShift
+  digest comparison above; the operator fans out new Builds for
+  all BuildSources whose inputs are stale. (This borrows the idea of OpenShift
   ImageStream triggers, but implemented as explicit, observable
   PipelineRuns.)
 
@@ -1346,7 +1352,7 @@ Builds operator including s2i and the docker strategy is deprecated in
 recent OCP releases; s2i's output-is-the-builder-image model also conflicts
 with our multi-stage minimal-base requirement), Shipwright (an attractive
 thin layer over Tekton - a possible future swap behind the
-Function->PipelineRun seam, but an avoidable extra dependency for now),
+BuildSource->PipelineRun seam, but an avoidable extra dependency for now),
 and operator-spawned buildah pods (fine for an MVP, but reinvents status,
 logs, retries and concurrency that Tekton provides for free).
 On the serving side: Knative Serving/Eventing (rejected for now - one
@@ -1408,7 +1414,7 @@ platform does about each part:
   honest limit: a runtime can still encode data in dependency-fetch
   requests (which mirror, which module name, how often), so this raises
   the cost of exfiltration rather than eliminating it.
-* **Forensics already exist.** Every FunctionBuild records the exact
+* **Forensics already exist.** Every Build records the exact
   input digests it used, so "which functions ran the poisoned runtime,
   and when" is the same digest-indexed lookup the rebuild fan-out uses -
   no new mechanism, just a new consumer of the provenance records.
@@ -1418,35 +1424,65 @@ Deliberately not built: sandboxing runtimes away from function sources
 over cluster policy (the image labels describe; the importer and its
 admission configuration decide).
 
-Function lifecycle: Function, FunctionBuild, FunctionDeployment
+The function lifecycle: BuildSource, Build, Function
 ==============================================================
 
-(Earlier revisions carried runtime/template config on the Function CR,
-which forced a "kalf.yaml vs Function CR - who wins?" rule. The fix was
-to stop using one CRD for three jobs: the logical function, its builds,
+(Naming note: the vocabulary is chosen so the user-facing word lands
+on the user-facing object. `Function` is what users create, configure
+and watch run - the rollout. `BuildSource` is the identity that owns
+the build stream: a repository plus a branch, the home of the observed
+kalf.yaml state. `Build` is one immutable build record. Two
+consequences worth knowing up front: `oc get functions` counts
+*rollouts*, not identities - staging and prod Functions of one codebase
+are two rows, a canary a third ("how many distinct functions do we
+run" is `oc get buildsources`); and the build-plane kinds (`Runtime`,
+`Extension`, `BuildSource`, `Build`) live in the `build.kalfda.org`
+API group, mirroring the `git.kalfda.org` precedent of one group per
+plane.)
+
+(Earlier revisions carried runtime/template config on a single CR,
+which forced a "kalf.yaml vs CR - who wins?" rule. The fix was
+to stop using one CRD for three jobs: the source identity, its builds,
 and its deployments.)
 
-**`Function`** - the logical function. Its spec is minimal: just the
-repository reference (RepositoryClaim or existing URL). Everything
+**`BuildSource`** - the identity that owns a build stream. Its spec is
+minimal: the repository reference (RepositoryClaim or existing URL)
+and an optional `branch` - the *identity branch*. Everything
 materialization-related is read from kalf.yaml in the repo and reflected
-into Function.status (observed runtime, observed extensions, interface,
+into BuildSource.status (observed runtime, observed extensions, interface,
 eventtypes, source revision) -
 Flux-style, single source of truth.
 
+**The identity branch.** `spec.repository.branch` selects the branch
+the BuildSource's observed kalf.yaml is read from and that its Builds
+track. Unset, it defaults to the repository's observed `defaultBranch`
+(the bare repo's HEAD, reported by the git plane's Repository status
+and reflected into BuildSource status Flux-style) - so the repo's HEAD
+resolves the identity only for sources that don't declare one, and
+renaming a default branch never silently redefines a BuildSource that
+pinned its identity. Sustained work on a `feature-x` branch is a
+separate, ephemeral BuildSource (same repository, `branch: feature-x`)
+with its own Builds and gate labels, deleted on merge; the pattern's
+costs are real and named: config and credentials are re-declared
+(shared config via `envFrom` ConfigMaps), observed state is reconciled
+per source, and merged-and-forgotten sources keep building on every
+input change - `oc get buildsources` plus the observed `sourceRevision`
+is the zombie hunt.
+
 **Monorepos (multiple functions per repository).** Deliberately out of
 scope for MVP - one function, one repository - but worth pinning down,
-because the CR shape already half-allows it (two Functions may reference
+because the CR shape already half-allows it (two BuildSources may reference
 the same RepositoryClaim; nothing in the schema prevents it). What is
 missing is path scoping and change detection, and the naive version of
-each is a trap: with N functions tracking a monorepo branch and every
-push rebuilding all of them, an *unchanged* function gets a new
-FunctionBuild and - since builds are not byte-reproducible - a new image
-digest, which a `buildSelector` deployment rolls to. Unnecessary
+each is a trap: with N sources tracking a monorepo branch and every
+push rebuilding all of them, an *unchanged* source gets a new
+Build and - since builds are not byte-reproducible - a new image
+digest, which a `buildSelector` Function rolls to. Unnecessary
 rebuilds are not just cost; they are unprompted production rolls.
 
 The extension path, when monorepo support is demanded:
 
-* the Function spec gains a `repository.path` (the function's root
+* the BuildSource spec gains a `repository.path` (the function's root
   within the repo), and kalf.yaml gains an opt-in `sourcePaths:` list -
   the function's source footprint (its root plus shared libs it
   imports). Push handling becomes Flux-style path filtering: rebuild a
@@ -1458,20 +1494,20 @@ The extension path, when monorepo support is demanded:
   repo root, `COPY . /src/` unchanged, `/bin/materialize /src/<path>`, generated
   files staying under the function root; `kalf materialize` exports
   only the function subtree.
-* what deliberately does *not* change: **FunctionBuild stays
-  per-function.** The tempting "build them all in one pipeline"
+* what deliberately does *not* change: **Build stays
+  per-source.** The tempting "build them all in one pipeline"
   optimization is the wrong shape at the record level - the build record
   is the unit of provenance, promotion and gating (`buildRef` pins one
   digest, gate labels certify one build, input-digest fan-out targets
-  functions individually), and one shared record would couple failure
-  domains (one function's failing gate blocking the others' rolls). The
+  sources individually), and one shared record would couple failure
+  domains (one source's failing gate blocking the others' rolls). The
   real savings it promises - one clone, warm caches - are mostly already
   captured by the shared Tekton cache workspaces, and "compile the shared
   library once" contradicts the model (each function materializes its
   own tree and ships its own image). If batching ever matters at fleet
-  scale, the Function -> PipelineRun seam allows it as an implementation
-  detail - one PipelineRun with per-function tasks, each still recording
-  its own FunctionBuild and pushing its own immutable tag - a scheduling
+  scale, the BuildSource -> PipelineRun seam allows it as an implementation
+  detail - one PipelineRun with per-source tasks, each still recording
+  its own Build and pushing its own immutable tag - a scheduling
   optimization, not a schema change.
 
 **`FunctionRequest`** - a one-shot, declarative "create this function for
@@ -1495,13 +1531,13 @@ spec:
 
 The operator creates the RepositoryClaim, waits for the repository,
 seeds it by invoking the runtime's `/bin/create`, and creates the
-Function pointing at the claim *and its seeded FunctionDeployment*
-(see the FunctionDeployment section); status reports the created
-Function, the deployment, and the
+BuildSource pointing at the claim *and its seeded Function*
+(see the Function section); status reports the created
+BuildSource, the seeded Function, and the
 clone URL. After completion the request is an inert record (deleting
 it deletes nothing) - the same request/realization split as
 RepositoryClaim -> Repository, one level up. The local flow never touches
-it: `kalf create` + push + apply a Function works exactly as before.
+it: `kalf create` + push + apply a BuildSource works exactly as before.
 
 (`kalf create --remote` is thin sugar over this CR and nothing more: it
 renders and `oc apply`s a FunctionRequest with the given
@@ -1511,19 +1547,19 @@ itself - everything happens server-side, exactly as for the console
 plugin. Both flows produce byte-identical CRs, so the CLI and the
 console are guaranteed to converge on the same result.)
 
-**`FunctionBuild`** - an immutable record of one build. Created by the
+**`Build`** - an immutable record of one build. Created by the
 operator (on push, runtime-input change, manual rebuild annotation) or,
 directly by users/CI for candidate builds. The spec is a disjunction of
 two flavors:
 
 ```
-apiVersion: kalfda.org/v1alpha1
-kind: FunctionBuild
+apiVersion: build.kalfda.org/v1alpha1
+kind: Build
 metadata:
   name: foo_processor-8f2ab
   namespace: foobar
 spec:
-  functionRef: foo_processor
+  sourceRef: foo_processor
   source:
     ref: main                  # managed build: branch / PR / tag;
                                # resolved at build time
@@ -1547,22 +1583,22 @@ For an imported build, the operator's job reduces to verifying
 pullability (digest resolution, optionally a verification Task) and
 reflecting it into status. This is where CI/CD lands naturally:
 
-* **Branch/PR builds**: a FunctionBuild with `source.ref: feature-x` - no
+* **Branch/PR builds**: a Build with `source.ref: feature-x` - no
   deployment implied, image tagged immutably per build.
-* **Runtime-input rebuilds**: the operator fans out new FunctionBuilds for
+* **Runtime-input rebuilds**: the operator fans out new Builds for
   every function whose latest build has stale inputs (see the rebuild
   rule above).
-* **Cross-cluster promotion**: an imported FunctionBuild with a pinned
+* **Cross-cluster promotion**: an imported Build with a pinned
   `image:` digest - see below.
-* **Build history**: `oc get functionbuilds -l kalfda.org/function=...`.
+* **Build history**: `oc get builds -l build.kalfda.org/source=...`.
 
-**Registry garbage collection** is managed through FunctionBuild
-lifecycle: the operator finalizes FunctionBuilds (deleting the registry
+**Registry garbage collection** is managed through Build
+lifecycle: the operator finalizes Builds (deleting the registry
 tag) according to policy. The retention rationale is worth stating,
-because it is narrower than in a traditional CI system: a FunctionBuild
+because it is narrower than in a traditional CI system: a Build
 is essentially the pair *(source revision, resolved input digests)*
 plus the PipelineRun that turned it into an image - and that pair is a
-*recipe*: a new FunctionBuild pinned to the same source SHA and the same
+*recipe*: a new Build pinned to the same source SHA and the same
 input digests recreates the artifact. The point of automatic builds is
 to track current code and current runtime inputs, so any build that is
 not current in that regard is a deletion candidate. The only value old
@@ -1570,7 +1606,7 @@ images hold beyond their recipe is *fast rollback* when current builds
 are broken - so retention is exactly a rollback window, nothing more:
 
 * **Always retain** any build whose digest is referenced by a
-  FunctionDeployment (cluster-wide, scaled-to-zero deployments included)
+  Function (cluster-wide, scaled-to-zero Functions included)
   - the existing rule, unchanged.
 * **Always retain** the last N successful builds per function (N small,
   e.g. 5-10): "roll back to the previous working build" almost always
@@ -1588,47 +1624,47 @@ only byte-reproducible builds yield the *same digest* (Go builds mostly
 are, with care; JVM/Maven builds generally are not). So rolling back to
 a retained build is instant and digest-stable; rolling back to an
 already-GC'd build means a rebuild with a *new* digest - the
-FunctionDeployment must be updated to the new digest, and digest
+Function must be updated to the new digest, and digest
 diffing across environments will show a change. Enterprises wanting
 stronger guarantees turn the knobs (N, M), not the structure.
 
 The mechanics deserve precision, because
 tags and digests are different registry objects:
 
-* The finalizer deletes **tags and the FunctionBuild CR only - never
+* The finalizer deletes **tags and the Build CR only - never
   manifests** - deliberately: digests may be aliased across builds
   (retried PipelineRuns, reproducible builds) and deleting a manifest
   breaks every reference to it. Manifest/blob reclamation is the
   registry's own unreferenced-GC mechanism, which is safe precisely
-  because digests referenced by live FunctionDeployments remain
+  because digests referenced by live Functions remain
   referenced.
-* The reference check scans **all FunctionDeployments cluster-wide by
+* The reference check scans **all Functions cluster-wide by
   the recorded image digest** (not buildRef name, not namespace-local) -
   a digest-indexed lookup, not a per-cycle scan, since GC at fleet scale
   runs often - and treats a scaled-to-zero deployment as deployed - a
   pruned image under a zero-scale deployment is a delayed outage that
   surfaces as a cold-start pull failure.
-* Digest references may outlive FunctionBuild CRs (a deployment whose
-  build record aged out); `FunctionDeployment.status` digest records
+* Digest references may outlive Build CRs (a Function whose
+  build record aged out); `Function.status` digest records
   are the authoritative "is this image still needed" source.
 
-**Multi-cluster builds and promotion.** Builds and deployments need not
+**Multi-cluster builds and promotion.** Builds and Functions need not
 live on the same cluster: an enterprise topology may use a dedicated
 build cluster, a stage cluster and a prod cluster - sharing one
 registry, or not, with promotion pipelines that may copy images between
-registries. The FunctionBuild CR is the seam this hangs on (same CRD,
+registries. The Build CR is the seam this hangs on (same CRD,
 two flavors - managed and imported, see above). Two registry topologies,
 with different rules:
 
 * **Shared registry across clusters**: digest references work unchanged,
   but a build cluster's GC cannot see other clusters'
-  FunctionDeployments. Retention policy on the build cluster must
+  Functions. Retention policy on the build cluster must
   therefore assume invisible external consumers (conservative
   keep-windows), or builds must be flagged as externally referenced by
   the promotion pipeline.
 * **Copy-on-promote (the robust pattern)**: the promotion pipeline copies
   the image into the destination cluster's registry and creates an
-  imported FunctionBuild referencing the *local* digest. Each cluster's
+  imported Build referencing the *local* digest. Each cluster's
   GC is then self-contained - the digest prod depends on lives in prod's
   registry, protected by prod's own reference checks. A straight OCI
 copy preserves the manifest digest, so "the same immutable artifact"
@@ -1641,25 +1677,24 @@ becomes necessary rather than nice-to-have - "trust me, this digest is
 good" is all the destination cluster has. That stays future work; the
 CR shape does not block on it.
 
-**`FunctionDeployment`** - the running workload:
+**`Function`** - the running workload:
 
 ```
 apiVersion: kalfda.org/v1alpha1
-kind: FunctionDeployment
+kind: Function
 metadata:
   name: foo_processor
   namespace: foobar
 spec:
-  functionRef: foo_processor
+  sourceRef: foo_processor
   buildRef: foo_processor-8f2ab     # explicit promotion (by digest)
-  # or: buildSelector:              # gated auto-roll (semantics below)
-  #   branch: main
-  #   requiresLabels:               # gate labels set by test pipelines
+  # or: buildSelector:              # gated auto-roll of the identity
+  #   requiresLabels:               # branch (semantics below)
   #     - kalfda.org/gate-test-foo=passed
   #     - kalfda.org/gate-test-bar=passed
   minScale: 0
   # runtime configuration (plain values + admin-managed credentials -
-  # see "Credentials and policy": never kalf.yaml, never the Function CR,
+  # see "Credentials and policy": never kalf.yaml, never the BuildSource CR,
   # never inline secrets)
   config:
     env:
@@ -1676,42 +1711,42 @@ spec:
   # resource overrides, ...
 ```
 
-This is what makes promotion real: the *same* FunctionBuild digest can be
+This is what makes promotion real: the *same* Build digest can be
 deployed to a staging namespace, soak-tested, then promoted to production
-by creating/updating a FunctionDeployment there - the same immutable
+by creating/updating a Function there - the same immutable
 artifact crosses environments, no rebuild, no inter-environment drift.
 The same holds across clusters (build cluster -> stage cluster -> prod
-cluster): the destination cluster records an imported FunctionBuild
+cluster): the destination cluster records an imported Build
 pointing at the digest (see "Multi-cluster builds and promotion").
-Blue-green/canary is later expressible as two FunctionDeployments of one
-Function with different buildRefs plus a traffic split. It also separates
-"what runs" (FunctionDeployment: KEDA objects, the Trigger's wiring
-target, replica policy) from "what was built" (FunctionBuild).
+Blue-green/canary is later expressible as two Functions of one
+BuildSource with different buildRefs plus a traffic split. It also separates
+"what runs" (Function: KEDA objects, the Trigger's wiring
+target, replica policy) from "what was built" (Build).
 
-**FunctionDeployments are explicit from day 1 - the operator seeds, it
-does not own.** On Function creation the operator seeds one
-FunctionDeployment (a degenerate gate-less `buildSelector` on the repo's
-observed default branch, `minScale: 0`, owner-referenced to the
-Function), so the simple flow stays zero-config - but it is a
+**Functions are explicit from day 1 - the operator seeds, it
+does not own.** On BuildSource creation the operator seeds one
+Function (a degenerate gate-less `buildSelector` on the source's
+identity branch, `minScale: 0`, owner-referenced to the
+BuildSource), so the simple flow stays zero-config - but it is a
 first-class, user-visible, user-patchable CR from the first release,
 never operator-private state. This is not just hygiene: it is where
 function-owned configuration (below) lives, so there is no phase in
 which a running function has no user-owned home for its `config`,
 `credentials` or `minScale`. Field ownership is server-side-apply
 discipline from day one: the operator's field manager writes only what
-it seeds (`functionRef`, the selector, the ownerReference); `config`,
+it seeds (`sourceRef`, the selector, the ownerReference); `config`,
 `credentials`, `minScale` and `buildRef` are user-owned fields the
-operator never writes. Phase 2 then adds *more* deployments (canary,
-branch selectors, gates) - not a migration of an implicit object into
+operator never writes. Phase 2 then adds *more* Functions (canary,
+gates) - not a migration of an implicit object into
 an explicit one; the schema and the ownership rules never change.
-Deleting the Function cascades to its seeded deployment; deleting just
-the deployment stops serving while builds and history remain - a
+Deleting the BuildSource cascades to its seeded Function; deleting just
+the Function stops serving while builds and history remain - a
 visible decision, not a surprise.
 
 The two promotion styles have deliberately different standing:
 
 * `buildRef` is the *promotion mechanism* - an immutable reference to one
-  FunctionBuild (and thereby an image digest) - and the pattern every
+  Build (and thereby an image digest) - and the pattern every
   environment that matters should use. It is what makes the
   cross-environment immutability story above real, and it is what a
   promotion pipeline (or a human, or a GitOps PR) writes: the platform's
@@ -1724,19 +1759,19 @@ The two promotion styles have deliberately different standing:
   `TestFailing` (or even `BuildFailing`-adjacent) build is an explicit,
   recorded decision - perhaps to debug the very failure - and blocking
   it would take the escape hatch away exactly when it is needed. The
-  FunctionBuild's conditions are visible on the CR; the human or
+  Build's conditions are visible on the CR; the human or
   pipeline doing the pinning's job is to look at them. (Selector rolls
   are the opposite rule by design: they only ever pick `Succeeded`
   builds - see below.)
 * `buildSelector` is *gated auto-roll* - a dev/test convenience where the
-  deployment auto-rolls to the latest build of the branch that satisfies
+  Function auto-rolls to the latest successful build of the source's
+  identity branch that satisfies
   a set of **gate labels**. Independent test pipelines run against builds
   and label them on success (`kalfda.org/gate-test-foo=passed`, ...);
   the selector's `requiresLabels` lists the labels a build must carry to
-  be promotable. The selector's branch is also what the push automation
-  builds: the union of live selectors across a Function's deployments is
-  the set of tracked branches (see "Build triggers") - you build what
-  you deploy. The gate is therefore explicit and composable, owned by
+  be promotable. (Which branch builds is not the selector's business -
+  that is the BuildSource's identity branch; see "Build triggers".)
+  The gate is therefore explicit and composable, owned by
   the pipelines rather than by the platform - but its semantics are
   pinned down:
 
@@ -1747,22 +1782,22 @@ The two promotion styles have deliberately different standing:
   - it only ever rolls *forward*: a gate label being removed from the
     currently-deployed build (a re-run test that failed) never rolls the
     workload back - it surfaces a `GateRevoked` condition on the
-    deployment so the uncertified running build is visible, and the next
+    Function so the uncertified running build is visible, and the next
     certified build rolls when it lands;
-  - the resolved FunctionBuild and its image digest are recorded in
-    `FunctionDeployment.status`, and every roll is appended to the
+  - the resolved Build and its image digest are recorded in
+    `Function.status`, and every roll is appended to the
     **roll log** (below), so "what is running" is always readable from
     the CR, not reconstructed from history;
   - it can be frozen (`kalfda.org/freeze=true` annotation) without
-    deleting the deployment - freezing is the rollback path for
-    selector-based deployments, and the thing to do during incident
+    deleting the Function - freezing is the rollback path for
+    selector-based Functions, and the thing to do during incident
     triage so a newly-certified build cannot move the workload
     mid-investigation;
   - the roll-forward decision is made by comparing the *recorded* last
     build in status against the current best match - never by
     re-resolving "latest matching" twice within one reconcile.
 
-Gate labels are ordinary FunctionBuild labels, so the trust model is
+Gate labels are ordinary Build labels, so the trust model is
 plain label-write RBAC: whoever may label builds in the namespace may
 certify them. If gates are a real security boundary, restrict the
 `kalfda.org/gate-*` label namespace to designated service accounts (e.g.
@@ -1772,11 +1807,11 @@ server-side-apply provenance is a possible later hardening, not MVP.
 **Integration/e2e testing: gate pipelines.** The gate machinery is
 deliberately owned by pipelines, not the platform - and it needs no
 platform extension to use. An integration/e2e pipeline is just another
-Kubernetes client of the FunctionBuild API (a Tekton pipeline triggered
+Kubernetes client of the Build API (a Tekton pipeline triggered
 by a build landing, or any CI system with cluster credentials):
 
-1. *Discover* - watch FunctionBuilds for the function
-   (`-l kalfda.org/function=...`) in `Succeeded` state, not yet carrying
+1. *Discover* - watch Builds for the function
+   (`-l build.kalfda.org/source=...`) in `Succeeded` state, not yet carrying
    the pipeline's gate label. Unit tests already ran in-build (see
    "Testing"), so the pipeline's business is everything above them.
    Operator fan-out rebuilds (runtime input changes) arrive through the
@@ -1784,14 +1819,14 @@ by a build landing, or any CI system with cluster credentials):
    integration behavior is still caught before any selector rolls.
 2. *Test* - the build's status records the immutable image digest; the
    natural e2e shape needs no platform "test mode": create a throwaway
-   `FunctionDeployment` in a sandbox namespace with `buildRef` pinned to
+   `Function` in a sandbox namespace with `buildRef` pinned to
    the build under test, plus whatever Triggers drive it, run the suite
    against it, delete both. (A test deployment of the candidate digest
    *is* the test environment - the same promotion mechanism, exercised
    one namespace early.)
 3. *Certify* - on success, label the build
-   (`oc label functionbuild/foo-8f2ab kalfda.org/gate-e2e=passed`).
-   Labels are metadata, not spec: labeling does not violate FunctionBuild
+   (`oc label build/foo-8f2ab kalfda.org/gate-e2e=passed`).
+   Labels are metadata, not spec: labeling does not violate Build
    immutability, and it is a patch, so pipelines certifying different
    gates concurrently do not conflict. On failure, remove the label - if
    that build is currently deployed, the existing `GateRevoked` semantics
@@ -1811,13 +1846,13 @@ security boundary, the label-write RBAC restriction above is the
 enforcement point; the platform adds nothing to this flow on purpose -
 the operator's build-completion Events (see the Tekton section) are the
 one convenience it provides (cheaper triggering than maintaining a
-FunctionBuild watch); anything a pipeline needs beyond that (a
+Build watch); anything a pipeline needs beyond that (a
 certification CRD with provenance) is a later hardening, not a missing
 primitive.
 
 **The roll log.** Every transition of "what is running" - selector roll,
-explicit `buildRef` promotion, a roll of the seeded deployment, rollback - is
-appended to a capped ring in `FunctionDeployment.status` (e.g. the last
+explicit `buildRef` promotion, a roll of the seeded Function, rollback - is
+appended to a capped ring in `Function.status` (e.g. the last
 20 entries):
 
 ```
@@ -1837,7 +1872,7 @@ external `buildRef` writes the operator observes the spec change but not
 the writer; `decidedBy` is filled from the server-side-apply field
 manager (or the `kalfda.org/promotion-reason` annotation convention).
 The ring is capped to keep status bounded - full history lives in the
-API server audit log and the FunctionBuild CRs; the ring only answers
+API server audit log and the Build CRs; the ring only answers
 "what happened recently, and why".
 
 Mass rebuilds are also where the roll log meets write amplification: a
@@ -1847,7 +1882,7 @@ each roll is a status write. The operator's mass-rebuild pacing (see
 costs with one mechanism: PipelineRuns *and* the resulting deployment
 reconciles are emitted in bounded waves, not all-at-once, so the API
 server sees a paced stream of small writes rather than a burst. Writes
-are also naturally self-limiting: only deployments that actually roll
+are also naturally self-limiting: only Functions that actually roll
 are written, and a rebuild that fails tests or validation rolls
 nothing.
 
@@ -1858,16 +1893,16 @@ the *same* artifact requires `buildRef`; the selector is for
 environments where "recent and certified" is good enough.
 
 Per-build overrides (e.g. a pinned runtime input for testing) belong to
-FunctionBuild; per-deployment overrides (resources, minScale) belong to
-FunctionDeployment; the Function CR stays override-free - every override
+Build; per-deployment overrides (resources, minScale) belong to
+Function; the BuildSource CR stays override-free - every override
 re-opens the two-sources problem.
 
-Phase 1: the operator creates FunctionBuilds and seeds one explicit
-FunctionDeployment per Function (latest successful build of the repo's
-observed default branch - the degenerate gate-less selector, recorded
+Phase 1: the operator creates Builds and seeds one explicit
+Function per BuildSource (latest successful build of the source's
+identity branch - the degenerate gate-less selector, recorded
 in the roll log as `via: seed`); additional user-created
-FunctionDeployments, gate labels and user/CI-created candidate builds
-come in phase 2, without schema changes - the seeded deployment is
+Functions, gate labels and user/CI-created candidate builds
+come in phase 2, without schema changes - the seeded Function is
 already a full citizen, so there is no implicit-to-explicit migration
 to survive.
 
@@ -1908,9 +1943,9 @@ Mode configuration (queue URL, topic, consumer group, batch size, ...) is
 read from the environment at runtime: changing which queue a function
 consumes, or its delivery options, is a config update and a pod roll -
 *never* a rebuild. This is why the concrete source binding never lives in
-kalf.yaml or in the build. Function-owned configuration (target
+kalf.yaml or in the build. BuildSource-owned configuration (target
 buckets, feature flags, data-access credentials) follows the same rule
-and lives on the FunctionDeployment - see "Credentials and policy".
+and lives on the Function - see "Credentials and policy".
 
 Observability
 -------------
@@ -1980,8 +2015,14 @@ webhook path mixes the two vocabularies.)
 Trigger
 -------
 
-Namespaced, per-function binding - the join point between a function
-and a concrete source, carrying its delivery policy:
+Namespaced, per-function binding - the join point between a running
+Function and a concrete source, carrying its delivery policy.
+`functionRef` points at the **Function** (the rollout), not the
+BuildSource: events are delivered to a running workload, and the
+Function *is* that workload - which makes the wiring target an
+explicit spec edge rather than an operator-guessed relationship. (A
+BuildSource with no live Function has nothing to deliver to; the
+operator surfaces that as a Trigger condition rather than guessing.)
 
 ```
 apiVersion: kalfda.org/v1alpha1
@@ -2009,7 +2050,7 @@ purely about *where events come from and how they are delivered*.)
 Trigger.status records the resolved serving state - the emitted KEDA
 object, native vs adapter mode, the resolved credential and the effective
 delivery policy - the serving-side provenance that mirrors the
-FunctionBuild CR on the build side.
+Build CR on the build side.
 
 Phase 1 allows one Trigger per function (one function handles multiple
 *eventtypes* by dispatching inside the wrapper - the dispatch machinery
@@ -2047,7 +2088,7 @@ spec:
   mode there is nothing to reach. `permittedSources` and the whole
   Credential check simply do not apply. (The function's *outbound*
   identities - reading the S3 bucket it was called about - are
-  FunctionDeployment `credentials`, same as any mode.)
+  Function `credentials`, same as any mode.)
 * **The route is derived, not declared.** The operator emits the
   InterceptorRoute (see "Serving machinery") named after the Trigger,
   and the resulting URL - derived from Trigger name, namespace and the
@@ -2190,7 +2231,7 @@ where the interceptor must hold requests in memory during cold start.
 Queues are the *safer* place for scale-to-zero, and the platform's
 economic pitch ("lots of services don't have to run all the time")
 depends on 0 being the fleet-wide default. `minScale: 1` per
-FunctionDeployment is the documented escape hatch for latency-sensitive
+Function is the documented escape hatch for latency-sensitive
 consumers; KEDA's activation threshold (activate from zero only once N
 messages are queued) is a noise-reduction knob for chatty queues.
 
@@ -2243,7 +2284,7 @@ Credentials and policy
 ----------------------
 
 Credentials are referenced by name, never inlined, and never flow through
-the Function CR, kalf.yaml, or the build:
+the BuildSource CR, kalf.yaml, or the build:
 
 ```
 apiVersion: kalfda.org/v1alpha1
@@ -2265,27 +2306,29 @@ spec:
   kinds are extensible, mirroring the fragment-extension model.
 * Admission/reconcile check: a Trigger's `credentialRef` is only valid if
   the credential's `permittedSources` covers the requested source ref;
-  otherwise the Function surfaces a `SourceUnauthorized` condition. This
+  otherwise the Trigger surfaces a `SourceUnauthorized` condition (its
+  natural home: next to the `credentialRef` that caused it - the
+  BuildSource never sees the Trigger). This
   is the "enforcing rules about what can connect to what" requirement,
   and it lives in the operator - not in runtimes or adapters.
 * Rotation never rebuilds: IRSA stores nothing; secret-based credentials
   are "update the Secret, roll the pod".
 
-**Function-owned configuration and data access.** A function processing
+**BuildSource-owned configuration and data access.** A function processing
 an S3 event typically needs more than the queue: it must *read the
 bucket* (and call other internal systems). That is runtime
 configuration, and the established rules decide where it lives almost by
 themselves: never in kalf.yaml (nothing that differs between staging and
 prod, or rotates, may trigger a rebuild - the same rule as mode
-configuration), never in the Function CR (override-free), never inline
+configuration), never in the BuildSource CR (override-free), never inline
 in any spec (secrets in CRs are an etcd/audit-log/`oc get` anti-pattern).
-Its home is the **FunctionDeployment** (see its spec above):
+Its home is the **Function** (see its spec above):
 
 * `config.env` / `config.envFrom` for plain values - bucket names,
   feature flags, log levels - including raw `secretKeyRef`/
   `secretRef` entries for arbitrary secrets (API tokens, internal
   service credentials). A config change is a pod roll, never a rebuild,
-  and staging/prod deployments of one Function legitimately differ here
+  and staging/prod Functions of one BuildSource legitimately differ here
   - which is exactly why it cannot live in the repo. (Why raw Secret
   refs are allowed rather than routing everything through Credentials:
   see the trust model below.)
@@ -2297,7 +2340,7 @@ Its home is the **FunctionDeployment** (see its spec above):
   `secret`-kind Credential adds no policy over the Secret it wraps.
 
 **Required configuration: the declared contract.** Config *values* live
-on the FunctionDeployment (above); a function's *config contract* - which
+on the Function (above); a function's *config contract* - which
 keys must exist for the code to work - is coupled to the code and is
 declared where the code is. The declaration is minimal by design: a
 name, a required flag, and a description. No values, no defaults, no
@@ -2307,7 +2350,7 @@ rotation rule that keeps values out of kalf.yaml. Three owners
 contribute, each in its own territory:
 
 * **kalf.yaml `config:`** - the function author's own declarations
-  (`TARGET_BUCKET`, feature flags, ...), reflected into Function status
+  (`TARGET_BUCKET`, feature flags, ...), reflected into BuildSource status
   with the other observed kalf.yaml fields;
 * **the runtime** - a well-known static file in the toolkit image
   (`/opt/kalfda/required-config.yaml`), imported into the Runtime CR by
@@ -2320,7 +2363,7 @@ contribute, each in its own territory:
 The operator merges the three at reconcile time - names are unioned and
 deduplicated, never conflicting (a key declared by both the user and an
 extension is redundant, not a collision) - and reflects the *effective
-config contract* into Function status, so it is available before any
+config contract* into BuildSource status, so it is available before any
 build exists. Description precedence is documentation-only: the user's
 description wins when present (the function author knows what their
 code does with the value); otherwise any contributing source's,
@@ -2328,9 +2371,9 @@ tie-broken by kalf.yaml's extension order, then the runtime. Nothing
 operational consumes descriptions - they feed `kalf run` skeletons and
 console forms only, so even a "wrong" merge pick changes no behavior.
 
-Validation: a FunctionDeployment missing a required key (no
+Validation: a Function missing a required key (no
 `config.env` value, `secretKeyRef`, or `envFrom` source for it) surfaces
-a `ConfigurationInvalid` condition on the deployment and blocks the
+a `ConfigurationInvalid` condition on the Function and blocks the
 *roll* - never the running workload - the same rule as
 `CredentialInvalid`. The check is a floor, not a type system: it
 verifies that a declared key has *some* source, nothing about the
@@ -2344,7 +2387,7 @@ consumer. For IRSA the reuse reflects reality: the role-ARN annotation
 lands on the function's serviceaccount, and whether that role may read
 a bucket is IAM policy; the platform's `permittedSources` governs only
 *source binding*. So the same Credential can serve both a Trigger and a
-FunctionDeployment when the admin's role covers both - the common case:
+Function when the admin's role covers both - the common case:
 the `foo_processor` role grants SQS consume *and* S3 read; one grant,
 both uses checked. The permission model generalizes one notch:
 
@@ -2369,20 +2412,20 @@ secrets-as-volumes-not-env hygiene); rotation follows the existing rule
 Kubernetes deal, not a new hole: creating a workload that mounts a
 Secret has never required read-Secret RBAC (a Pod creator can mount any
 Secret in the namespace by name - kubelet, or here the operator, does
-the mounting). A FunctionDeployment creator therefore has exactly the
+the mounting). A Function creator therefore has exactly the
 power a Pod creator has, and trust is namespace-scoped, like Pods. The
 Credential CR is accordingly not a *security* wrapper for opaque
 secrets - it is the *policy and tooling* seam for external-system
 identities (source permissions, IRSA, provisioned Kafka users).
 Enterprises that want the Credential path to be the only one restrict
-raw Secret refs - on FunctionDeployments and Pods alike - via
+raw Secret refs - on Functions and Pods alike - via
 admission policy: a cluster-policy concern the platform deliberately
 does not re-implement.
 
 Two constraints worth stating rather than hiding:
 
 * the AWS IRSA annotation is single-valued: two `aws-irsa` credentials
-  on one function is a `CredentialInvalid` error on the deployment -
+  on one function is a `CredentialInvalid` error on the Function -
   the fix is admin-side (compose the IAM policies into one role), not
   platform-side;
 * a missing or non-permitted Credential surfaces `CredentialInvalid`
@@ -2407,10 +2450,10 @@ Phased rollout
    demands it - deliberately last: least shared machinery, most distinct
    operational story.
 
-Function status conditions (inventory)
+BuildSource status conditions (inventory)
 --------------------------------------
 
-Function status conditions:
+BuildSource status conditions:
 
 * `BuildOutdated` (input digests stale),
 * `BuildFailing` (rebuild against current runtime inputs is failing -
@@ -2420,10 +2463,12 @@ Function status conditions:
   tests points at a poisoned input),
 * `ConfigurationInvalid` (kalf.yaml names a runtime/extension/eventtype
   that is missing or incompatible - see "Missing or invalid
-  runtime/extension configuration" above),
-* `SourceUnauthorized` (credential does not permit the source).
+  runtime/extension configuration" above).
 
-FunctionDeployment status conditions:
+(All four are properties of the build stream, which is why they live on
+the CR that owns it - not on any particular Function rollout.)
+
+Function status conditions:
 
 * `ConfigurationInvalid` (a required config key has no source - see
   "Required configuration"),
@@ -2433,9 +2478,15 @@ FunctionDeployment status conditions:
   for the function, or conflicts with another of the same kind - see
   "Credentials and policy").
 
-Trigger status carries delivery-health conditions (adapter vs native
-mode, credential resolution, source health). (Observed kalf.yaml config
-is reflected in Function status, not as a condition - there is nothing
+Trigger status conditions:
+
+* `SourceUnauthorized` (the Trigger's credential does not permit its
+  source - see "Credentials and policy"),
+* delivery health (adapter vs native mode, credential resolution,
+  source health).
+
+(Observed kalf.yaml config
+is reflected in BuildSource status, not as a condition - there is nothing
 to drift against.) Keep these lists curated - conditions are the
 platform's user-facing contract, and which CR each lives on is part of
 that contract.
