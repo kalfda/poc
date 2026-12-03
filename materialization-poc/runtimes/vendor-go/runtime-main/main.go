@@ -4,9 +4,10 @@
 //                   existing function source tree (kalf.yaml must exist)
 //   /bin/create   - create mode: initialize a new function directory
 //                   (kalf.yaml + handler.go) - user-owned files ONLY. The
-//                   tree itself is always materialized via the runtime
+//                   tree itself is always materialized via the composed
 //                   Containerfile's "src" target (see kalf materialize),
-//                   so composite runtimes behave identically everywhere.
+//                   so functions composing extensions behave identically
+//                   everywhere.
 //   /bin/meta     - print the runtime's self-description (name)
 //
 // All are compiled from this source; the mode is selected via argv[0]
@@ -25,8 +26,9 @@ import (
 const runtimeDir = "/opt/kalfda/runtime"
 
 type config struct {
-	runtime   string
-	eventtype string
+	runtime    string
+	extensions []string
+	eventtype  string
 }
 
 func parseSimpleYaml(data string) map[string]string {
@@ -48,6 +50,13 @@ func parseKalfYaml(path string) (config, error) {
 	}
 	cfg := parseSimpleYaml(string(data))
 	c.runtime = cfg["runtime"]
+	if exts := cfg["extensions"]; exts != "" {
+		for _, e := range strings.Split(exts, ",") {
+			if e = strings.TrimSpace(e); e != "" {
+				c.extensions = append(c.extensions, e)
+			}
+		}
+	}
 	c.eventtype = cfg["eventtype"]
 	if c.eventtype == "" {
 		c.eventtype = "http"
@@ -101,12 +110,12 @@ func readRuntimeMeta() runtimeMeta {
 
 // doMaterialize generates all boilerplate for an existing function tree.
 //
-// Composite runtimes materialize their managed library inputs directly
-// into <src>/.kalfda/managed/<name>/ BEFORE this runs (via the runtime
-// Containerfile's src stage - which is also what "kalf materialize"
-// builds locally). Materialization merges those inputs into the generated
-// go.mod: their module entries point at the already-materialized sources
-// under .kalfda/managed/<name>/.
+// Functions composing extensions have the extension inputs materialized
+// directly into <src>/.kalfda/managed/<order>-<name>/ BEFORE this runs
+// (via the platform preamble's src stage - which is also what "kalf
+// materialize" builds locally). Materialization merges those inputs into
+// the generated go.mod: their module entries point at the
+// already-materialized sources under .kalfda/managed/<order>-<name>/.
 func doMaterialize(src string) error {
 	if _, err := os.Stat(filepath.Join(src, "kalf.yaml")); err != nil {
 		return fmt.Errorf("no kalf.yaml in %s (did you mean 'create'?)", src)
@@ -126,9 +135,9 @@ func doMaterialize(src string) error {
 		return err
 	}
 
-	// Managed library inputs (one directory per input image of a composite
-	// runtime), already materialized into .kalfda/managed/<name>/ by the
-	// runtime Containerfile's src stage. Only the generated go.mod entries
+	// Extension inputs (one directory per composed extension, ordered),
+	// already materialized into .kalfda/managed/<order>-<name>/ by the
+	// platform preamble's src stage. Only the generated go.mod entries
 	// are merged here - the sources are used in place.
 	goMod := "module function\n\ngo 1.24\n\nrequire vendor.com/kalfda/go-runtime v1.2.0\nreplace vendor.com/kalfda/go-runtime => ./.kalfda/runtime-lib\n"
 	if managedInputs, err := os.ReadDir(filepath.Join(src, ".kalfda/managed")); err == nil {
@@ -176,30 +185,31 @@ func doMaterialize(src string) error {
 		}
 	}
 
-	fmt.Printf("Materialized %s (runtime=%s eventtype=%s)\n", src, cfg.runtime, cfg.eventtype)
+	fmt.Printf("Materialized %s (runtime=%s eventtype=%s extensions=%v)\n", src, cfg.runtime, cfg.eventtype, cfg.extensions)
 	return nil
 }
 
 // doCreate initializes a new function directory with the user-owned files.
-// The runtime name normally comes from the image's self-description, but a
-// composite runtime reuses another runtime's toolkit image - so the
-// caller (kalf / the operator) may override it via KALFDA_RUNTIME_NAME.
-func doCreate(dir, eventtype string) error {
+// The runtime comes from the image's self-description; the ordered
+// extension list is passed by the caller (kalf / the operator), since it
+// is the function's choice, not the runtime's - extensions are composed
+// per-function via kalf.yaml.
+func doCreate(dir, eventtype string, extensions []string) error {
 	meta := readRuntimeMeta()
-	if n := os.Getenv("KALFDA_RUNTIME_NAME"); n != "" {
-		meta.name = n
-	}
 
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	kalfYaml := fmt.Sprintf("runtime: %s\neventtype: %s\n",
 		meta.name, eventtype)
+	if len(extensions) > 0 {
+		kalfYaml += fmt.Sprintf("extensions: %s\n", strings.Join(extensions, ","))
+	}
 	handlerTpl, err := os.ReadFile(filepath.Join(runtimeDir, "handler.go.tpl"))
 	if err != nil {
 		return err
 	}
-	handler := render(string(handlerTpl), map[string]string{"KALFDA_EVENTTYPE": eventtype})
+	handler := render(string(handlerTpl), map[string]string{"KALFDA_EVENTTYPE": eventtype, "KALFDA_RUNTIME": meta.name})
 
 	for name, content := range map[string]string{
 		"kalf.yaml":  kalfYaml,
@@ -214,7 +224,7 @@ func doCreate(dir, eventtype string) error {
 		}
 	}
 
-	fmt.Printf("Created function in %s (runtime=%s eventtype=%s)\n", dir, meta.name, eventtype)
+	fmt.Printf("Created function in %s (runtime=%s eventtype=%s extensions=%v)\n", dir, meta.name, eventtype, extensions)
 	fmt.Println("Only user-owned (git-committable) files were written; the tree")
 	fmt.Println("is always materialized later: 'kalf materialize' locally, or the Containerfile")
 	fmt.Println("src stage in a build")
@@ -244,12 +254,17 @@ func main() {
 		}
 		fs := flag.NewFlagSet("create", flag.ExitOnError)
 		eventtype := fs.String("eventtype", "http", "event type the function handles")
+		var extensions []string
+		fs.Func("extension", "extension the function composes (repeatable, ordered)", func(s string) error {
+			extensions = append(extensions, s)
+			return nil
+		})
 		fs.Parse(args)
 		if fs.NArg() != 1 {
-			fmt.Fprintln(os.Stderr, "usage: create [--eventtype TYPE] DIR")
+			fmt.Fprintln(os.Stderr, "usage: create [--eventtype TYPE] [--extension NAME]... DIR")
 			os.Exit(2)
 		}
-		if err := doCreate(fs.Arg(0), *eventtype); err != nil {
+		if err := doCreate(fs.Arg(0), *eventtype, extensions); err != nil {
 			fmt.Fprintln(os.Stderr, "ERROR:", err)
 			os.Exit(1)
 		}

@@ -25,18 +25,19 @@ do_meta() {
 }
 
 do_create() {
-    local eventtype="http" dir=""
+    local eventtype="http" dir="" ext
+    local -a extensions=()
     while [ $# -gt 0 ]; do
         case "$1" in
             --eventtype) eventtype="$2"; shift 2 ;;
+            --extension) extensions+=("$2"); shift 2 ;;
             *) dir="$1"; shift ;;
         esac
     done
-    [ -n "$dir" ] || die "usage: create [--eventtype TYPE] DIR"
+    [ -n "$dir" ] || die "usage: create [--eventtype TYPE] [--extension NAME]... DIR"
 
     local runtime base method
     runtime="$(yaml_get "$RUNTIME_DIR/runtime.yaml" name)"
-    runtime="${KALFDA_RUNTIME_NAME:-$runtime}"   # composite runtimes share this toolkit image
     base="$(printf '%s' "${eventtype##*.}" | tr -cd '[:alnum:]')"
     method="on${base^}"                          # com.acme.OrderShipped -> onOrderShipped
 
@@ -50,18 +51,23 @@ do_create() {
     {
         echo "runtime: $runtime"
         echo "eventtype: $eventtype"
+        # the ordered extension list is the function's choice (passed by
+        # kalf / the operator), not the runtime's
+        [ "${#extensions[@]}" -gt 0 ] && echo "extensions: $(IFS=,; echo "${extensions[*]}")"
     } > "$dir/kalf.yaml"
 
-    echo "Created function in $dir (runtime=$runtime eventtype=$eventtype)"
+    echo "Created function in $dir (runtime=$runtime eventtype=$eventtype extensions=${extensions[*]:-none})"
     echo "Only user-owned (git-committable) files were written; the tree"
     echo "is always materialized later: 'kalf materialize' locally, or the"
     echo "Containerfile src stage in a build"
 }
 
 # --- fragment merge: THE core of the extension model ----------------------
-# Extension images ship declarative fragments (never scripts). Each input
-# image materialized into <src>/.kalfda/managed/<name>/ may carry a
-# fragment.yaml (schema kalfda.org/dependencies/v1alpha1):
+# Extension images ship declarative fragments (never scripts). Each
+# extension composed by the function (ordered, from kalf.yaml) is
+# materialized by the platform preamble into
+# <src>/.kalfda/managed/<order>-<name>/ and may carry a fragment.yaml
+# (schema kalfda.org/dependencies/v1alpha1):
 #
 #   boms:          # -> merged into <dependencyManagement> (pom imports)
 #     - g:a:v

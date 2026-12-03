@@ -1,0 +1,12 @@
+# The acme managed-library extension image. Independently versioned and
+# rebuildable - e.g. the "lib-acme" team shipping a patched dependency set -
+# without touching any runtime toolkit image or any function repository.
+#
+# Extension contract: all content lives under /opt/kalfda. The platform's
+# materialization preamble copies that root into
+# /src/.kalfda/managed/<order>-<name>/ of the function tree (the library's
+# own go.mod declares its module path, which the vendor-go runtime's
+# materialization merges into the generated root go.mod).
+FROM scratch
+
+COPY lib/ /opt/kalfda/

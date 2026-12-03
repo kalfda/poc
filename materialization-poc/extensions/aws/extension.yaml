@@ -1,0 +1,11 @@
+# The aws extension of the quarkus-maven runtime: pure DATA, no code. What
+# it contributes to every function composing it is a declarative dependency
+# fragment, understood (and merged) by the quarkus-maven runtime's
+# /bin/materialize - extensions are data, runtimes are code.
+#
+# The quarkus-amazon-services BOM version is pinned HERE (in the extension
+# image), never in the base runtime and never in a function repository.
+name: aws
+runtimes:
+  - quarkus-maven
+image: localhost/kalfda-ext-aws

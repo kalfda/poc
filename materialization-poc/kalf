@@ -1,33 +1,36 @@
 #!/usr/bin/env bash
 # kalf - proof-of-concept CLI for the kalfda runtime materialization/build model.
-# Everything is done with local podman + the runtimes' Containerfiles.
+# Everything is done with local podman + Containerfiles composed from two
+# parts: a platform-rendered materialization preamble + the runtime's build
+# Containerfile.
 #
-# The Runtime model (see runtimes/*/runtime.yaml): a runtime is a *list of
-# named image inputs* + a runtime-owned Containerfile referencing them by
-# ARG name. In the PoC, kalf resolves the image refs from the local
-# runtimes/ directory; on the cluster the operator would resolve them from
-# the Runtime CR (to digests, at PipelineRun-creation time).
+# The model (see kalfda-plan.md):
+#   * a Runtime  (runtimes/<name>/runtime.yaml)  = toolkit/base image inputs
+#     + a build Containerfile that may assume a completed "src" stage at /src;
+#   * an Extension (extensions/<name>/extension.yaml) = a *data image* whose
+#     content lives under /opt/kalfda, compatible with certain runtimes;
+#   * a function's kalf.yaml selects the runtime AND the ordered extension
+#     list - the function, not the runtime, composes extensions.
 #
-# The one convention beyond "a Containerfile": every runtime's Containerfile
-# must expose a targetable "src" stage that ends with the fully
-# materialized source tree at /src. That is what makes local dev work for
-# arbitrary composite runtimes:
-#
-#   kalf materialize = podman build --target src ... && export /src back
-#                  into the checkout - literally the same stages the
-#                  on-cluster build runs, so local and cluster materialization
-#                  are identical by construction.
+# `kalf` renders the platform preamble (one stage per extension image,
+# copying /opt/kalfda into /src/.kalfda/managed/<order>-<name>/, then the
+# "src" stage: committed sources + /bin/materialize) and concatenates the
+# runtime's build Containerfile after it. On the cluster the operator would
+# do exactly the same rendering at PipelineRun-creation time.
 set -euo pipefail
 
 LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUNTIMES_DIR="$LIB_DIR/runtimes"
+EXTENSIONS_DIR="$LIB_DIR/extensions"
 
 usage() {
     cat <<EOF
 Usage:
-  kalf build-runtime <runtime-dir>       Build a runtime's images
-                                         (toolkit image + images/*/)
-  kalf create [--eventtype TYPE] [name]  Create a new function in ./<name>
+  kalf build-runtime <runtime-dir>       Build a runtime's toolkit image
+  kalf build-extension <extension-dir>   Build an extension's image
+  kalf create [--runtime R] [--extension E]...
+             [--eventtype TYPE] [name]
+                                         Create a new function in ./<name>
                                          (default: current dir name)
   kalf materialize [dir]                 Materialize into the local checkout
                                          (for local dev / IDEs)
@@ -37,10 +40,16 @@ EOF
     exit 1
 }
 
-# minimal kalf.yaml parsing: key: value
+# minimal kalf.yaml parsing: key: value (lists are comma-separated)
 kalf_yaml_get() {
     local dir="$1" key="$2"
     sed -n "s/^[[:space:]]*${key}:[[:space:]]*//p" "$dir/kalf.yaml" | head -1
+}
+
+# a kalf.yaml "extensions:" value -> one extension name per line, in order
+kalf_yaml_extensions() {
+    local dir="$1"
+    kalf_yaml_get "$dir" extensions | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' || true
 }
 
 func_dir() {
@@ -56,9 +65,8 @@ func_name() { basename "$(func_dir "$1")"; }
 
 # Load a runtime's declaration (runtimes/<name>/runtime.yaml - the PoC
 # equivalent of the Runtime CR). Sets:
-#   RUNTIME_CF        path to the rendered Containerfile
-#   RUNTIME_ARGS      podman --build-arg name=ref for every image input
-#   RUNTIME_TOOLKIT  the ref of the input named "toolkit"
+#   RUNTIME_BUILD_CF   path to the runtime's build Containerfile fragment
+#   RUNTIME_IMAGES     name:ref lines of the runtime's image inputs
 load_runtime() {
     local runtime="$1"
     local conf="$RUNTIMES_DIR/$runtime/runtime.yaml"
@@ -67,28 +75,101 @@ load_runtime() {
         exit 1
     fi
 
-    RUNTIME_CF="$(mktemp --suffix=-containerfile)"
-    # name: ref pairs from the images: section...
-    local images
-    images="$(awk '/^images:/{f=1;next} f && /^[^ ]/{f=0} f && /^  /{sub(/^  /,""); print}' "$conf")"
-    # ...and the containerfile: | block (dedented by 2)
-    awk -v out="$RUNTIME_CF" '
+    RUNTIME_BUILD_CF="$(mktemp --suffix=-build.cf)"
+    RUNTIME_IMAGES="$(awk '/^images:/{f=1;next} f && /^[^ ]/{f=0} f && /^  /{sub(/^  /,""); print}' "$conf")"
+    # the containerfile: | block (dedented by 2) - the runtime's BUILD
+    # Containerfile (everything from the "src" stage down)
+    awk -v out="$RUNTIME_BUILD_CF" '
         /^containerfile:[[:space:]]*\|/ { incf=1; next }
         incf && /^  / { print substr($0, 3) > out; next }
         incf && /^[^ ]/ { incf=0 }
     ' "$conf"
+}
 
-    RUNTIME_ARGS=()
-    RUNTIME_TOOLKIT=""
-    local line name ref
-    while IFS= read -r line; do
-        [ -n "$line" ] || continue
-        name="${line%%:*}"
-        ref="${line#*:}"
-        ref="${ref# }"
-        RUNTIME_ARGS+=(--build-arg "$name=$ref")
-        if [ "$name" = "toolkit" ]; then RUNTIME_TOOLKIT="$ref"; fi
-    done <<< "$images"
+# Load an extension's declaration (extensions/<name>/extension.yaml - the
+# PoC equivalent of the Extension CR). Sets EXT_IMAGE and EXT_RUNTIMES.
+load_extension() {
+    local ext="$1"
+    local conf="$EXTENSIONS_DIR/$ext/extension.yaml"
+    if [ ! -f "$conf" ]; then
+        echo "ERROR: unknown extension '$ext' (no $conf - is it built/fetched?)" >&2
+        exit 1
+    fi
+    EXT_IMAGE="$(sed -n 's/^image:[[:space:]]*//p' "$conf")"
+    EXT_RUNTIMES="$(sed -n 's/^  - //p' "$conf")"
+}
+
+# Compose the full Containerfile for a function: the platform-rendered
+# materialization preamble (extension stages + the "src" stage) followed by
+# the runtime's build Containerfile. Sets:
+#   COMPOSED_CF    path to the composed Containerfile
+#   COMPOSED_ARGS  podman --build-arg name=ref for every image input
+# This is exactly what the operator renders at PipelineRun-creation time.
+compose_containerfile() {
+    local dir="$1"
+    local runtime extensions ext
+    runtime="$(kalf_yaml_get "$dir" runtime)"
+    load_runtime "$runtime"
+
+    COMPOSED_CF="$(mktemp --suffix=-containerfile)"
+    COMPOSED_ARGS=()
+
+    # collect the function's extensions (ordered, from kalf.yaml),
+    # validating runtime compatibility (build-time validation, per the plan)
+    local -a exts=() ext_images=()
+    while IFS= read -r ext; do
+        [ -n "$ext" ] || continue
+        load_extension "$ext"
+        if ! grep -qx "$runtime" <<< "$EXT_RUNTIMES"; then
+            echo "ERROR: extension '$ext' does not support runtime '$runtime'" >&2
+            exit 1
+        fi
+        exts+=("$ext")
+        ext_images+=("$EXT_IMAGE")
+    done < <(kalf_yaml_extensions "$dir")
+
+    local toolkit
+    toolkit="$(sed -n 's/^  toolkit:[[:space:]]*//p' "$RUNTIMES_DIR/$runtime/runtime.yaml")"
+
+    # --- render: global ARG header + extension stages + src stage
+    # (the materialization preamble) + the runtime's build Containerfile
+    {
+        local line name ref n ext i
+        # global ARG header: every image input, runtime's and extensions'
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            name="${line%%:*}"; ref="${line#*:}"; ref="${ref# }"
+            echo "ARG $name"
+            COMPOSED_ARGS+=(--build-arg "$name=$ref")
+        done <<< "$RUNTIME_IMAGES"
+        for i in "${!exts[@]}"; do
+            echo "ARG ext_${exts[$i]}"
+            COMPOSED_ARGS+=(--build-arg "ext_${exts[$i]}=${ext_images[$i]}")
+        done
+
+        # one stage per selected extension
+        for ext in "${exts[@]}"; do
+            echo
+            echo "FROM \${ext_${ext}} AS ext_${ext}"
+        done
+
+        # the "src" stage: sources on top, extensions materialized in,
+        # then the runtime's materialize logic
+        echo
+        echo "# --- platform-rendered materialization preamble ---"
+        echo "FROM ${toolkit} AS src"
+        echo "COPY . /src/"
+        n=0
+        for ext in "${exts[@]}"; do
+            n=$((n + 1))
+            echo "COPY --from=ext_${ext} /opt/kalfda /src/.kalfda/managed/${n}-${ext}"
+        done
+        echo "RUN /bin/materialize /src"
+
+        echo
+        echo "# --- runtime-owned build Containerfile (from runtime.yaml) ---"
+        cat "$RUNTIME_BUILD_CF"
+    } > "$COMPOSED_CF"
 }
 
 cmd_build_runtime() {
@@ -96,30 +177,36 @@ cmd_build_runtime() {
     dir="$(cd "$dir" && pwd)"
     local name; name="$(basename "$dir")"
 
-    # the runtime's own toolkit image (its Containerfile), if it has one
-    # (composite runtimes may reuse another runtime's toolkit image)
-    if [ -f "$dir/Containerfile" ]; then
-        podman build -t "localhost/kalfda-runtime-$name" "$dir"
-        echo "Runtime toolkit image: kalfda-runtime-$name"
+    # the runtime's toolkit image (its Containerfile)
+    if [ ! -f "$dir/Containerfile" ]; then
+        echo "ERROR: no Containerfile in $dir (a runtime's toolkit image)" >&2
+        exit 1
     fi
+    podman build -t "localhost/kalfda-runtime-$name" "$dir"
+    echo "Runtime toolkit image: kalfda-runtime-$name"
+}
 
-    # additional image inputs (images/<input-name>/Containerfile),
-    # tagged kalfda-<input-name> to match the refs in runtime.yaml
-    local d input
-    for d in "$dir"/images/*/; do
-        [ -f "$d/Containerfile" ] || continue
-        input="$(basename "$d")"
-        podman build -t "localhost/kalfda-$input" "$d"
-        echo "Runtime image input: kalfda-$input"
-    done
+cmd_build_extension() {
+    local dir="${1:?extension dir required}"
+    dir="$(cd "$dir" && pwd)"
+    local name; name="$(basename "$dir")"
+
+    if [ ! -f "$dir/image/Containerfile" ]; then
+        echo "ERROR: no image/Containerfile in $dir (an extension's image)" >&2
+        exit 1
+    fi
+    podman build -t "localhost/kalfda-ext-$name" "$dir/image"
+    echo "Extension image: kalfda-ext-$name"
 }
 
 cmd_create() {
-    local runtime="${KALF_RUNTIME:-vendor-go}" eventtype="http" name=""
+    local runtime="vendor-go" eventtype="http" name=""
+    local -a extensions=()
     while [ $# -gt 0 ]; do
         case "$1" in
-            --runtime)   runtime="$2"; shift 2 ;;
-            --eventtype) eventtype="$2"; shift 2 ;;
+            --runtime)    runtime="$2"; shift 2 ;;
+            --extension)  extensions+=("$2"); shift 2 ;;
+            --eventtype)  eventtype="$2"; shift 2 ;;
             *) name="$1"; shift ;;
         esac
     done
@@ -131,35 +218,47 @@ cmd_create() {
     fi
 
     load_runtime "$runtime"
+    local toolkit
+    toolkit="$(sed -n 's/^  toolkit:[[:space:]]*//p' "$RUNTIMES_DIR/$runtime/runtime.yaml")"
 
-    # /bin/create writes ONLY the files that belong in git (kalf.yaml +
-    # handler stub). This is exactly what the operator would push to a
-    # newly provisioned function repository on Function CR creation -
-    # deliberately *without* materializing: generated boilerplate is never
-    # committed, it is always re-derived (kalf materialize locally, or the
-    # Containerfile src stage in a build).
+    local -a create_args=(--eventtype "$eventtype")
+    local ext
+    for ext in "${extensions[@]}"; do
+        # fail fast on unknown extensions / incompatible runtimes
+        load_extension "$ext"
+        if ! grep -qx "$runtime" <<< "$EXT_RUNTIMES"; then
+            echo "ERROR: extension '$ext' does not support runtime '$runtime'" >&2
+            exit 1
+        fi
+        create_args+=(--extension "$ext")
+    done
+
+    # /bin/create writes ONLY the files that belong in git (kalf.yaml -
+    # recording the runtime AND the ordered extension list - + handler
+    # stub). This is exactly what the operator would push to a newly
+    # provisioned function repository on Function CR creation - deliberately
+    # *without* materializing: generated boilerplate is never committed, it
+    # is always re-derived (kalf materialize locally, or the composed
+    # Containerfile's src stage in a build).
     podman run --rm \
         -v "$(pwd):/work:Z" \
-        -e KALFDA_RUNTIME_NAME="$runtime" \
-        "$RUNTIME_TOOLKIT" \
-        /bin/create --eventtype "$eventtype" "/work/$name"
+        "$toolkit" \
+        /bin/create "${create_args[@]}" "/work/$name"
     echo "Created $target (only user-owned files; run 'kalf materialize $name' or 'kalf build $name' to materialize the tree)"
 }
 
 cmd_materialize() {
     local dir; dir="$(func_dir "${1:-.}")"
-    local runtime
-    runtime="$(kalf_yaml_get "$dir" runtime)"
-    load_runtime "$runtime"
+    compose_containerfile "$dir"
 
-    # Build ONLY the runtime's "src" stage (build context = the
-    # function checkout), then export /src back into the checkout. This is
-    # byte-identical to what the on-cluster build's src stage does,
-    # and materializes managed library inputs (composite runtimes) too.
+    # Build ONLY the "src" stage of the composed Containerfile (build
+    # context = the function checkout), then export /src back into the
+    # checkout. This is byte-identical to what the on-cluster build's src
+    # stage does, and materializes extension inputs too.
     local tmpimg; tmpimg="kalfda-src-$(func_name "$dir")"
     podman build --target src \
-        -f "$RUNTIME_CF" \
-        "${RUNTIME_ARGS[@]}" \
+        -f "$COMPOSED_CF" \
+        "${COMPOSED_ARGS[@]}" \
         -t "$tmpimg" \
         "$dir"
 
@@ -173,17 +272,16 @@ cmd_materialize() {
 
 cmd_build() {
     local dir; dir="$(func_dir "${1:-.}")"
-    local runtime image
-    runtime="$(kalf_yaml_get "$dir" runtime)"
-    load_runtime "$runtime"
+    compose_containerfile "$dir"
 
-    # Full build: the runtime Containerfile's default (final) target. All
-    # image inputs are passed as ARGs, resolved from the runtime.yaml (on
-    # the cluster: the Runtime CR, pinned to digests).
-    image="$(func_name "$dir")"
+    # Full build: the composed Containerfile's default (final) target. All
+    # image inputs are passed as ARGs, resolved from the runtime.yaml /
+    # extension.yaml files (on the cluster: the Runtime/Extension CRs,
+    # pinned to digests).
+    local image; image="$(func_name "$dir")"
     podman build \
-        -f "$RUNTIME_CF" \
-        "${RUNTIME_ARGS[@]}" \
+        -f "$COMPOSED_CF" \
+        "${COMPOSED_ARGS[@]}" \
         -t "$image" \
         "$dir"
     echo "Function image: $image"
@@ -195,10 +293,11 @@ cmd_run() {
 }
 
 case "${1:-}" in
-    build-runtime) shift; cmd_build_runtime "$@" ;;
-    create)        shift; cmd_create "$@" ;;
+    build-runtime)  shift; cmd_build_runtime "$@" ;;
+    build-extension) shift; cmd_build_extension "$@" ;;
+    create)         shift; cmd_create "$@" ;;
     materialize)    shift; cmd_materialize "$@" ;;
-    build)         shift; cmd_build "$@" ;;
-    run)           shift; cmd_run "$@" ;;
+    build)          shift; cmd_build "$@" ;;
+    run)            shift; cmd_run "$@" ;;
     *) usage ;;
 esac

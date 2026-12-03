@@ -13,86 +13,115 @@ and Containerfiles — no operator, no CRDs, no cluster.
   stub) of a new function. No boilerplate is generated at create time.
 * **Toolkit image** — the runtime-owned image carrying the
   materialization/build logic and managed framework sources.
+* **Extension** — a *data image* whose content lives under `/opt/kalfda`
+  (a dependency fragment, managed library sources, eventtype templates).
+  Never a script. Which extensions a function uses is the *function's*
+  choice, declared in kalf.yaml — not the runtime's.
 
 ## What it demonstrates
 
-1. **A Runtime is a list of named image inputs + a Containerfile** that
-   composes them (`runtimes/<name>/runtime.yaml` — the PoC equivalent of
-   the Runtime CR). Roles like "toolkit" or "final base" are conventions
-   of the runtime's Containerfile, not enforced by the platform:
+1. **Runtimes and extensions are separate things, composed per-function.**
 
-   - `runtimes/vendor-go/` — a simple runtime: one toolkit image
-     (`kalfda-runtime-vendor-go`, built on `hi/go`, carrying the
-     materialization/build logic and the managed framework sources) plus the
-     final base image.
-   - `runtimes/acme-go/` — a **composite runtime**: it *reuses* vendor-go's
-     toolkit image unchanged and composes it with an independently
-     versioned managed-library image (`kalfda-lib_acme`, built from
-     `runtimes/acme-go/images/lib_acme/`). The lib team can bump their
-     image without touching the toolkit image or any function repo.
+   - A **Runtime** (`runtimes/<name>/runtime.yaml` — the PoC equivalent of
+     the Runtime CR) declares its image inputs (toolkit, final base) and
+     its **build Containerfile**: everything from the `src` stage down —
+     the build step, the final base image, the artifact copy, the
+     entrypoint. This is the part that is genuinely language-specific.
 
-   - `runtimes/quarkus-maven/` — the Java equivalent: a Quarkus/Funqy
-     runtime on `ubi9/openjdk-21` (maven included). The function repo
-     contains only `kalf.yaml` + a Funqy class
-     (`src/main/java/function/Function.java`); materialization generates the
-     `pom.xml` with the (runtime-pinned) Quarkus platform version.
-   - `runtimes/quarkus-maven-aws/` — a **fragment extension**: composes
-     the quarkus-maven toolkit image (reused unchanged) with
-     `kalfda-aws_lib`, an image shipping only a declarative dependency
-     fragment (`fragment.yaml`, schema `kalfda.org/dependencies/v1alpha1`: BOM
-     imports + dependencies). The **base runtime's** `/bin/materialize`
-     merges all materialized fragments into the generated `pom.xml`
-     (deterministic ordering, dedup by groupId:artifactId, version
-     conflicts are hard errors). Extensions are data; runtimes are code.
+     - `runtimes/vendor-go/` — a Go runtime: one toolkit image
+       (`kalfda-runtime-vendor-go`, built on `hi/go`, carrying the
+       materialization/build logic and the managed framework sources) plus
+       the final base image.
+     - `runtimes/quarkus-maven/` — the Java equivalent: a Quarkus/Funqy
+       runtime on `ubi9/openjdk-21` (maven included). The function repo
+       contains only `kalf.yaml` + a Funqy class
+       (`src/main/java/function/Function.java`); materialization generates
+       the `pom.xml` with the (runtime-pinned) Quarkus platform version.
+
+   - An **Extension** (`extensions/<name>/extension.yaml` — the PoC
+     equivalent of the Extension CR) declares its image and the runtimes
+     it is compatible with. Two examples:
+
+     - `extensions/acme/` — an enterprise managed-library extension: an
+       image shipping Go sources with their own `go.mod`
+       (independently versionable — the lib team can bump it without
+       touching any toolkit image or function repo). The vendor-go
+       runtime's materialization merges it into the generated `go.mod`.
+     - `extensions/aws/` — a **fragment** extension: an image shipping
+       only a declarative dependency fragment (`fragment.yaml`, schema
+       `kalfda.org/dependencies/v1alpha1`: BOM imports + dependencies).
+       The **base runtime's** `/bin/materialize` merges all materialized
+       fragments into the generated `pom.xml` (deterministic ordering,
+       dedup by groupId:artifactId, version conflicts are hard errors).
+       Extensions are data; runtimes are code.
+
+   There is deliberately **no runtime inheritance**: instead of an
+   `acme-go` runtime extending `vendor-go`, acme publishes an Extension
+   and each function composes it via kalf.yaml's (ordered) `extensions:`
+   list — two functions on the same runtime can use different extension
+   sets.
+
+2. **The build is a composed Containerfile, in two parts:**
+
+   * a **platform-rendered materialization preamble** — one stage per
+     selected extension (copying its `/opt/kalfda` root into
+     `/src/.kalfda/managed/<order>-<name>/`), then the **`src` stage**
+     (committed sources on top, `/bin/materialize`), and
+   * the **runtime's build Containerfile** (from `runtime.yaml`),
+     concatenated after it — it may assume a completed `src` stage at
+     `/src`.
+
+   `kalf` renders exactly this composition (see `compose_containerfile`
+   in `./kalf`); on the cluster the operator would do the same rendering
+   at PipelineRun-creation time. Local and cluster builds are therefore
+   byte-identical *by construction*.
 
    The toolkit image's entry points (the runtime contract):
    - `/bin/create` — writes ONLY the git-committable user-owned files
-     (`kalf.yaml` + handler stub; the runtime name is passed via
-     `KALFDA_RUNTIME_NAME` since composite runtimes share a toolkit
-     image). This is exactly what the operator would push to a newly
+     (`kalf.yaml` — recording the runtime *and the ordered extension
+     list*, since extensions are the function's choice — + handler
+     stub). This is exactly what the operator would push to a newly
      provisioned function repository — deliberately *without* any
      materialization.
    - `/bin/materialize` — regenerates all boilerplate: `main.go`, `go.mod`
      with pinned versions (the *only* place versions exist), the managed
-     framework library (`.kalfda/runtime-lib`), and — for composite
-     runtimes — merges the pre-materialized managed library inputs under
-     `.kalfda/managed/<name>/` into the generated `go.mod`.
-   - `/bin/build` — compiles the materialized tree into `bin/function`.
+     framework library (`.kalfda/runtime-lib`), and — for functions
+     composing extensions — merges the pre-materialized extension inputs
+     under `.kalfda/managed/<order>-<name>/` into the generated `go.mod`
+     / `pom.xml`.
+   - `/bin/build` — compiles the materialized tree (`bin/function` /
+     `target/quarkus-app`).
    - `/bin/meta` — the runtime image's self-description (name).
-
-2. **The one convention beyond "a Containerfile"**: every runtime's
-   Containerfile must expose a targetable **`src` stage** ending with
-   the fully-materialized source tree at `/src`, with all managed inputs
-   already materialized (the `COPY --from` of library inputs happens
-   *inside* the `src` stage, *before* `/bin/materialize` runs — this is
-   what makes composite runtimes work both on the cluster and locally).
 
 3. **A function repo contains only user code**
    (`functions/hello-processor/`, `functions/acme-processor/`):
-   `handler.go` + `kalf.yaml`. No `go.mod`, no `main()`, no server code, no
-   pinned versions — and no copy of managed libraries.
+   `handler.go` + `kalf.yaml` (+, for Java, the Funqy class). No `go.mod`,
+   no `main()`, no server code, no pinned versions — and no copy of
+   managed libraries. kalf.yaml names the runtime and the extensions —
+   never any image or version.
 
-4. **Local dev is the same Containerfile as the cluster build**:
-   - `kalf materialize` = `podman build --target src` (context = the
-     function checkout, one `--build-arg` per named image input) + export
-     of `/src` back into the checkout. The IDE gets the complete tree,
-     including managed library sources; local and cluster materialization
-     are byte-identical *by construction*.
-   - `kalf build` = full build of the same Containerfile (final target).
+4. **Local dev is the same composed Containerfile as the cluster build**:
+   - `kalf materialize` = `podman build --target src` of the composed
+     Containerfile (context = the function checkout, one `--build-arg`
+     per image input) + export of `/src` back into the checkout. The IDE
+     gets the complete tree, including extension-managed library sources.
+   - `kalf build` = full build of the same composed Containerfile (final
+     target).
    - `kalf create` = `/bin/create` (user files only — what the operator
-     would seed a newly provisioned git repo with on Function CR creation;
-     no materialization, nothing generated is ever committed).
+     would seed a newly provisioned git repo with on FunctionRequest
+     creation; no materialization, nothing generated is ever committed).
 
 ## Usage
 
 ```sh
 cd materialization-poc
-./kalf build-runtime runtimes/vendor-go         # Go runtimes
-./kalf build-runtime runtimes/acme-go
-./kalf build-runtime runtimes/quarkus-maven     # Java runtimes
-./kalf build-runtime runtimes/quarkus-maven-aws
+./kalf build-runtime runtimes/vendor-go        # Go runtime
+./kalf build-extension extensions/acme         # ...and its extensions
+./kalf build-runtime runtimes/quarkus-maven    # Java runtime
+./kalf build-extension extensions/aws          # ...and its extensions
 
-./kalf create --runtime acme-go --eventtype com.acme.OrderShipped my-function
+./kalf create --runtime vendor-go --extension acme \
+              --eventtype com.acme.OrderShipped my-function
                                           # only kalf.yaml + handler.go (git-ready)
 ./kalf materialize functions/acme-processor   # materialize into local checkout
 ./kalf build functions/acme-processor     # build the function image
@@ -100,15 +129,25 @@ cd materialization-poc
 
 curl -H 'Ce-Type: com.acme.OrderShipped' -H 'Ce-Source: test' -d 'hello' localhost:8080/
 # {"result":"audit[com.acme.OrderShipped from test]: HELLO"}
-#          ^^^^^ from the acme managed library (composite runtime)
+#          ^^^^^ from the acme managed-library extension
 
-# Quarkus/Funqy function with the aws fragment extension merged in:
+# Quarkus/Funqy function composing the aws fragment extension:
 ./kalf materialize functions/s3-processor     # -> pom.xml (funqy + aws BOM/deps)
 ./kalf build functions/s3-processor       # maven build (downloads deps)
 ./kalf run functions/s3-processor
 
 curl -X POST -d '"a new file in the bucket"' localhost:8080/onObjectCreated
 # "s3 processor got: a new file in the bucket"
+```
+
+Trying to compose an extension with a runtime it does not declare
+compatibility with fails fast (`kalf create` checks up front; the
+materialization preamble's rendering would fail the same way on the
+cluster — the operator's build-time validation):
+
+```sh
+./kalf create --runtime quarkus-maven --extension acme nope
+# ERROR: extension 'acme' does not support runtime 'quarkus-maven'
 ```
 
 ## Notes
@@ -125,3 +164,8 @@ curl -X POST -d '"a new file in the bucket"' localhost:8080/onObjectCreated
 - `.kalfda/` (everything under it: `runtime-lib/`, `managed/`) plus the
   generated root files (`go.mod`, `main.go`, `pom.xml`, ...) are runtime-
   owned, gitignored, and regenerated from scratch on every build.
+- The PoC's kalf.yaml uses a flat `key: value` format with a
+  comma-separated `extensions:` list; the real kalf.yaml (see
+  kalfda-plan.md) is a versioned document with a proper ordered list —
+  the PoC parser (`kalf`'s `kalf_yaml_get` and the runtimes' simple
+  parsers) is deliberately minimal.

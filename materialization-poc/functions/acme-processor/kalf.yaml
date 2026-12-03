@@ -1,2 +1,3 @@
-runtime: acme-go
+runtime: vendor-go
+extensions: acme
 eventtype: com.acme.OrderShipped

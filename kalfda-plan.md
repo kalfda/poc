@@ -447,10 +447,9 @@ toolkit.
 The extension model: extensions (data) vs. runtime extensions (code)
 ---------------------------------------------------------------------
 
-(Validated in the PoC: `runtimes/quarkus-maven` + the
-`runtimes/quarkus-maven-aws` fragment extension - see materialization-poc/.
-The PoC models the extension as a composed runtime; the CRD design below
-makes it a separate, function-selected Extension CR.)
+(Validated in the PoC: `runtimes/quarkus-maven` + the `extensions/aws`
+fragment extension, function-selected via kalf.yaml - see
+materialization-poc/.)
 
 **Extensions (data).** An Extension CR points at an image that only adds
 managed libraries (BOMs, dependencies, properties, configuration

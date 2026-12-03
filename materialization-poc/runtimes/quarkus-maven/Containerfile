@@ -20,7 +20,7 @@ FROM registry.access.redhat.com/ubi9/openjdk-21:latest
 
 # the ubi9 openjdk images default to USER 185; this is a *builder* image,
 # the materialize/build entry points run as root (the final runtime user is
-# set by the runtime Containerfile's final stage)
+# set by the build Containerfile's final stage)
 USER 0
 
 COPY bin/runtime.sh /usr/local/bin/kalfda-runtime.sh

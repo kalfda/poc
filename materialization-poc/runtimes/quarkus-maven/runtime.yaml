@@ -1,21 +1,18 @@
-# The quarkus-maven Runtime "CR": named image inputs + the runtime-owned
-# Containerfile (see kalfda-plan.md, "The extension model").
+# The quarkus-maven Runtime "CR": the toolkit/base image inputs + the
+# runtime's *build* Containerfile (the second half of the composed
+# Containerfile - it may assume a completed "src" stage at /src, provided
+# by the platform-rendered materialization preamble; see kalfda-plan.md,
+# "The extension model").
 name: quarkus-maven
 images:
   toolkit: localhost/kalfda-runtime-quarkus-maven
   base: registry.access.redhat.com/ubi9/openjdk-21-runtime:latest
 containerfile: |
-  ARG toolkit
+  # --- runtime-owned build Containerfile (concatenated after the platform
+  # preamble's src stage; "base" is declared globally by the composed file)
   ARG base
 
-  # Target "src": the fully-materialized source tree at /src (what
-  # kalf materialize builds and exports; identical stages to the cluster build).
-  FROM ${toolkit} AS src
-  COPY . /src/
-  RUN /bin/materialize /src
-
-  FROM ${toolkit} AS build
-  COPY --from=src /src /src
+  FROM src AS build
   RUN /bin/build /src
 
   FROM ${base}

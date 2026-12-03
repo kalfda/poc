@@ -1,4 +1,4 @@
-// Package audit is a managed library of the acme-go composite runtime.
+// Package audit is a managed library of the acme extension (composed per-function via kalf.yaml).
 // Function code may import it; its version is managed by the lib-acme
 // image, never pinned in any function repository.
 package audit

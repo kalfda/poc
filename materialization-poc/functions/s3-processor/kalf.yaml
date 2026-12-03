@@ -1,2 +1,3 @@
-runtime: quarkus-maven-aws
+runtime: quarkus-maven
+extensions: aws
 eventtype: com.amazonaws.s3.ObjectCreated

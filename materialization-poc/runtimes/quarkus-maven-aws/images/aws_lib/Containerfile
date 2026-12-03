@@ -1,7 +1,0 @@
-# The aws extension image: pure DATA, no code. What it contributes to
-# every function built on the quarkus-maven-aws runtime is a declarative
-# dependency fragment, understood (and merged) by the base quarkus-maven
-# runtime's /bin/materialize.
-FROM scratch
-
-COPY fragment.yaml /opt/kalfda/fragment.yaml
