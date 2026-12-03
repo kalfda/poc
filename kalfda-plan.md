@@ -216,7 +216,7 @@ Which instructs the operator to setup a git repository (may eventually
 support various backends; note the separate `git.kalfda.org` API group -
 git provisioning is an independent operator, PoC'd separately in git-poc/), perhaps there may be a SourceRepositoryClaimConfiguration or something that would allow users to upload their own gpg public key in advance for all their future repository claims, so the provisioned repositories can be pulled by their key.)
 
-Once provisioned, the Function status gets updated with the repository claim reference, so the user can see the git clone URL in the Function.
+Once provisioned, the Function status gets updated with the repository claim reference (including the Repository's observed `defaultBranch` - the bare repo's HEAD - which the implicit FunctionDeployment's selector builds and tracks), so the user can see the git clone URL in the Function.
 
 A Function CR can also be created with an existing git repository 
 ```
@@ -932,16 +932,69 @@ the rebuild machinery's business, so they get their own signal:
 Build triggers
 ~~~~~~~~~~~~~~
 
-* Git push: the in-cluster git server (see git-poc) sends a webhook to a
-  Tekton EventListener, creating a FunctionBuild (and its PipelineRun) for
-  the affected Function.
+Who creates a FunctionBuild, and why (make this explicit, because push
+handling depends on it):
+
+* **The Function controller (operator)** - for push-driven builds of
+  *tracked branches* (below) and for runtime/extension-input rebuild
+  fan-out.
+* **Users/CI directly** - candidate builds: a FunctionBuild with
+  `source.ref: feature-x`, PR builds, pinned-input test builds. Applying
+  the CR *is* the API; no push automation is involved.
+* **Manual** - `oc annotate function/foo_processor kalfda.org/rebuild=true`
+  (or a `kalf build --remote` convenience command).
+
+**Git push: the webhook triggers reconciliation; it never creates
+FunctionBuilds.** The in-cluster git server (see git-poc) posts to an
+operator-served webhook endpoint (not to a Tekton EventListener applying
+CRs from a TriggerTemplate): branch-filtering and coalescing decisions
+belong in the operator, where conditions and reconciliation already
+live, not in Tekton-internal config - and webhooks are, deliberately,
+only an optimization to trigger reconciliation sooner (the same
+philosophy as the rebuild rule). Tekton stays dumb: it only ever runs
+PipelineRuns for FunctionBuilds that already exist.
+
+**Which branches build: derived from the deployments, not configured.**
+A `buildSelector` names a branch; the union of live selectors across a
+Function's deployments *is* the set of branches worth building:
+
+* a push to a branch some deployment's selector tracks -> the operator
+  creates (or supersedes) a FunctionBuild for that exact SHA;
+* a push to an untracked branch -> nothing; candidate builds of
+  untracked branches are the users/CI flow above;
+* creating a deployment that selects a new branch starts building it;
+  deleting the last deployment that tracked a branch stops. One
+  declaration drives both build-tracking and deploy-tracking - you build
+  what you deploy - and there is no separate policy knob to drift.
+* `buildRef`-pinned deployments (the promotion mechanism) contribute
+  nothing to push-triggered builds - a pinned deployment is explicitly
+  not tracking.
+
+The phase-1 implicit FunctionDeployment's selector uses the *repo's
+default branch*, observed - the git plane's Repository status reports
+`defaultBranch` (the bare repo's HEAD), reflected into Function status
+Flux-style like the rest of the observed state. No spec field anywhere;
+phase-2 explicit deployments select any branch via
+`buildSelector.branch`.
+
+**Coalescing (rapid push loops).** The operator tracks, per (function,
+branch), the desired revision - the latest pushed SHA. Reconcile rule:
+
+* if the newest build for that branch is already exactly that SHA (any
+  state), do nothing;
+* if a build for that branch is in flight for an older SHA, let it
+  finish (no cancellation churn) and queue the newer SHA - at most one
+  pending build per (function, branch) exists at a time, so a push loop
+  produces one build of the final SHA, not N PipelineRuns;
+* a build is only *wanted* while its branch is tracked; in-flight builds
+  of a branch that stopped being tracked are left to complete (their
+  images are immutable-tagged and GC-able), but no new ones are created.
+
 * Runtime input change: detected by the resolver controller via the
   digest comparison above; the operator fans out new FunctionBuilds for
   all Functions whose inputs are stale. (This borrows the idea of OpenShift
   ImageStream triggers, but implemented as explicit, observable
   PipelineRuns.)
-* Manual: `oc annotate function/foo_processor kalfda.org/rebuild=true`
-  (or a `kalf build --remote` convenience command).
 
 Registry selection
 ~~~~~~~~~~~~~~~~~~
@@ -1207,7 +1260,10 @@ The two promotion styles have deliberately different standing:
   a set of **gate labels**. Independent test pipelines run against builds
   and label them on success (`kalfda.org/gate-test-foo=passed`, ...);
   the selector's `requiresLabels` lists the labels a build must carry to
-  be promotable. The gate is therefore explicit and composable, owned by
+  be promotable. The selector's branch is also what the push automation
+  builds: the union of live selectors across a Function's deployments is
+  the set of tracked branches (see "Build triggers") - you build what
+  you deploy. The gate is therefore explicit and composable, owned by
   the pipelines rather than by the platform - but its semantics are
   pinned down:
 
@@ -1277,8 +1333,9 @@ FunctionDeployment; the Function CR stays override-free - every override
 re-opens the two-sources problem.
 
 Phase 1: the operator creates FunctionBuilds and maintains one implicit
-FunctionDeployment per Function (latest successful build of the default
-branch - the degenerate gate-less selector, recorded in the roll log);
+FunctionDeployment per Function (latest successful build of the repo's
+observed default branch
+- the degenerate gate-less selector, recorded in the roll log);
 explicit FunctionDeployments, gate labels and user/CI-created candidate
 builds come in phase 2, without schema changes.
 
@@ -1381,9 +1438,11 @@ deliberately more general than "event transport": an http function
 serving a REST endpoint is not processing events at all, and the
 event-ness of a payload is the EventType/handler-interface business, not
 the invocation mode's. This also removes the near-collision with
-Tekton's Triggers used for build webhooks above - "kalfda Trigger" no
+Tekton's Triggers - "kalfda Trigger" no
 longer needs disambiguation in mixed contexts, since the cluster-scoped
-vocabulary no longer mentions triggers at all.)
+vocabulary no longer mentions triggers at all. (The build webhook is
+operator-served anyway - see "Build triggers" - so not even the
+webhook path mixes the two vocabularies.)
 
 Trigger
 -------
