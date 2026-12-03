@@ -77,7 +77,7 @@ cluster-scoped CRDs on the cluster).
 
 ```
 $ oc get eventtypes.kalfda.org
-TYPE                            COMMON TRIGGERS
+TYPE                            COMMON MODES
 com.amazonaws.s3.ObjectCreated  sqs
 com.amazonaws.s3.ObjectDeleted  sqs
 ...
@@ -85,8 +85,8 @@ com.acme.OrderCreated           http,sqs
 com.acme.OrderShipped           http,sqs
 ...
 
-$ oc get triggerkinds.kalfda.org
-KIND       MODE     ADAPTER               CREDENTIAL KINDS
+$ oc get invocationmodes.kalfda.org
+NAME       FAMILY   ADAPTER               CREDENTIAL KINDS
 http       http     -                     -
 sqs        queue    kalfda-sqs-adapter    aws-irsa
 kafka      queue    kalfda-kafka-adapter  strimzi-user,sasl-plain
@@ -99,10 +99,11 @@ stub `onOrderCreated`). The naming follows CloudEvents on purpose: an
 EventType value *is* a CloudEvents `type` value, and dispatch happens on
 the CloudEvents type (`Ce-Type` header routing, as the PoC does).
 `commonTriggers` is only a UX default for `kalf create` inference - in
-principle any eventtype can arrive over any trigger kind.
+principle any eventtype can arrive over any invocation mode.
 
-TriggerKind (also cluster-scoped) describes the *delivery contract*: how
-events of any eventtype are carried to a function (see "Serving and event
+InvocationMode (also cluster-scoped) describes the *invocation
+contract*: how a function is invoked - over HTTP, per SQS message, per
+Kafka record/batch - whatever the payload (see "Serving and event
 delivery" below).
 
 (Naming note: earlier revisions also registered `http` and `cloudevents`
@@ -115,17 +116,17 @@ kalf.yaml (not a registry entry):
   (`OrderCreated onOrderCreated(OrderCreated)`);
 * `cloudevents`: a generic CloudEvent in, CloudEvent out
   (`CloudEvent foo(CloudEvent)`) - since the CloudEvents envelope is
-  transport-neutral, this interface works over *any* trigger kind;
+  transport-neutral, this interface works over *any* invocation mode;
 * `http`: the raw HTTP exchange (`Response foo(Request)`) - only
-  meaningful with the http trigger kind.
+  meaningful with the http invocation mode.
 
 Named eventtypes are delivered in a CloudEvents envelope with `type:`
 set to the eventtype name, so `typed` and `cloudevents` compose
 naturally. Interfaces are implemented by runtimes - a small closed set
 to start with; a CRD can be introduced later if custom interfaces are
 ever needed. Note that "http" still appears on both sides of the
-interface / trigger-kind divide, and the two roles are orthogonal: as a
-*trigger kind* it is a transport (how events arrive); as an *interface*
+interface / invocation-mode divide, and the two roles are orthogonal: as
+an *invocation mode* it is how the function is invoked; as an *interface*
 it is a handler shape (what user code sees).)
 
 Which runtimes can *parse* which eventtypes - and which handler
@@ -166,8 +167,8 @@ support lists: `eventTypes` (which payload contracts it can parse /
 materialize typed handlers for out of the box - extensions can *add*
 more, so a function's effective eventtype support is runtime + kalf.yaml's
 extensions, validated at build time), `interfaces` (which handler interfaces
-it implements: `typed`, `cloudevents`, `http`), and `triggers` (which
-delivery modes it implements *natively* - e.g. `sqs: native` vs
+it implements: `typed`, `cloudevents`, `http`), and `modes` (which
+invocation modes it implements *natively* - e.g. `sqs: native` vs
 `kafka: adapter` - a "native" claim being a passed conformance-suite
 version, see "Adapters" and "The mode conformance suite" below); plus
 the kalf.yaml and fragment schema versions it understands (see the
@@ -203,7 +204,7 @@ metadata:
   namespace: foobar
 spec:
   functionRef: foo_processor
-  triggerKind: sqs
+  invocationMode: sqs
   source:
     ref: https://sqs.us-east-1.amazonaws.com/123456789012/foo_processor
   credentialRef:
@@ -257,7 +258,7 @@ version are ignored (additive evolution must not break old consumers). A
 runtime declares which kalf.yaml schema versions it supports, alongside
 its other support lists (see the toolkit contract below); an old runtime
 composed with a function declaring a newer schema is a visible
-`BuildFailing`-style error, not a silent mis-materialization. (Same
+`ConfigurationInvalid`-style error, not a silent mis-materialization. (Same
 reasoning as the CRDs' own `apiVersion` - the most authoritative file in
 the system should not be the only artifact without one.)
 
@@ -493,7 +494,8 @@ semantics:
   the fragment merge itself
 
 Compatibility is declared on the Extension CR and validated at build
-time (a `BuildFailing` with a clear message - "extension `aws` does not
+time (a `ConfigurationInvalid` condition with a clear message -
+"extension `aws` does not
 support runtime `vendor-go`" - rather than a silent mis-materialization):
 an Extension lists the runtimes (or runtime families, via the fragment
 schema version) it is compatible with, and the eventtypes it offers. The
@@ -863,6 +865,39 @@ fallback).
 (SBOMs, build provenance metadata) can be layered on later without
 changing this mechanism.)
 
+Missing or invalid runtime/extension configuration
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Runtime and Extension CRs are referenced *softly* from kalf.yaml (by
+name), and cluster-side state can disappear or change under a function:
+the named runtime or extension was uninstalled; an extension that is
+not compatible with the runtime; an eventtype (or interface, or kalf.yaml
+schema version) the runtime - with the function's composed extensions -
+does not support. None of these are code problems, and none of them are
+the rebuild machinery's business, so they get their own signal:
+
+* the Function surfaces a **`ConfigurationInvalid`** condition, naming
+  the exact problem ("runtime `vendor-go` not found", "extension `aws`
+  does not support runtime `quarkus-maven`", "eventtype
+  `com.acme.OrderCreated` not provided by `vendor-go` or its composed
+  extensions"), distinct from `BuildFailing` - the operator can tell a
+  mass code breakage from a runtime uninstall at a glance;
+* an existing FunctionDeployment **keeps running** on its last
+  successful build - a missing runtime blocks new builds, it never
+  stops a running workload (same rule as failed builds); the condition
+  is the remedy pointer, not a demolition order;
+* deliberately, there are **no finalizers** on Runtime/Extension CRs
+  blocking deletion while dependents exist - dependency checks at
+  deletion time are a scalability trap (every runtime uninstall would
+  have to scan the fleet), and a blocked deletion would make the cure
+  (removing a bad runtime) harder than the disease. `oc get functions
+  -o jsonpath=... | grep ConfigurationInvalid` (or a simple label
+  selector the operator maintains) is the "who is affected" lookup;
+* the operator *may* create FunctionBuilds for a `ConfigurationInvalid`
+  function and let them fail fast in validation, so the failure shows up
+  in the same place as every other build failure - but the condition is
+  the authoritative state, set before any build is attempted.
+
 Build triggers
 ~~~~~~~~~~~~~~
 
@@ -903,8 +938,8 @@ Function->PipelineRun seam, but an avoidable extra dependency for now),
 and operator-spawned buildah pods (fine for an MVP, but reinvents status,
 logs, retries and concurrency that Tekton provides for free).
 On the serving side: Knative Serving/Eventing (rejected for now - one
-substrate, KEDA, covers both http triggers (HTTP add-on via the
-supported CMA operator, scale-to-zero) and queue triggers (native
+substrate, KEDA, covers both http mode (HTTP add-on via the
+supported CMA operator, scale-to-zero) and queue modes (native
 scalers), and Knative Eventing's broker/channel machinery is avoidable
 given adapters + Triggers; on OpenShift, Knative is available as the
 supported OpenShift Serverless operator and its activator plays the same
@@ -1237,10 +1272,13 @@ uniform across modes and languages even though the transport differs.
 Modes
 -----
 
-Modes are per-transport, not per-family: `http`, `sqs` and `kafka` are
+Modes are per-transport, not per-family (the InvocationMode CR's
+`family` field groups modes that share machinery - `http` vs `queue` -
+but does not merge them): `http`, `sqs` and `kafka` are
 *separate* modes (SQS visibility-timeout/delete-on-success and Kafka
 consumer-group/offset-commit semantics are different logic, not a config
-flag). A mode is a triple:
+flag). Each mode corresponds to one InvocationMode CR. A mode is a
+triple:
 
 * wrapper code (materializer-generated glue around the handler),
 * serving machinery (the KEDA scaler configuration for the mode),
@@ -1282,34 +1320,39 @@ platform's code/config split:
   `Instrumentation` CR may exist for functions wanting agent-level
   extras; the env-var contract still governs the envelope.
 
-TriggerKind
------------
+InvocationMode
+--------------
 
-Cluster-scoped CRD describing the *delivery contract* - how events of any
-eventtype are carried to functions:
+Cluster-scoped CRD describing the *invocation contract* - how a function
+is invoked, whatever the payload:
 
 ```
 apiVersion: kalfda.org/v1alpha1
-kind: TriggerKind
+kind: InvocationMode
 metadata:
   name: sqs
 spec:
-  mode: queue
+  family: queue
   adapter: kalfda-sqs-adapter:1.2   # fallback when the runtime lacks native mode support
   kedaScaler: aws-sqs-queue
   delivery:
     semantics: at-least-once
     defaultRetry: { maxAttempts: 5, backoff: 30s }
-    dlq: <function>-dlq        # naming convention; admin-provisioned for now
+    dlq: <trigger>-dlq         # naming convention; admin-provisioned for now
   credentialKinds: [aws-irsa]
 ```
 
 (Naming note: FaaS platforms usually call the per-function *binding* a
-"trigger"; the cluster-scoped contract one level up is our addition,
-hence TriggerKind. Also note the name collision with Tekton's Triggers
-(used for build webhooks above) - different API groups (`kalfda.org` vs
-`triggers.tekton.org`), but user-facing docs should always say "kalfda
-Trigger" in mixed contexts.)
+"trigger"; that name is kept for the namespaced, per-function CR below.
+The cluster-scoped contract one level up - *how* a function is invoked
+(over HTTP, per queue message, ...) - is the InvocationMode. The name is
+deliberately more general than "event transport": an http function
+serving a REST endpoint is not processing events at all, and the
+event-ness of a payload is the EventType/handler-interface business, not
+the invocation mode's. This also removes the near-collision with
+Tekton's Triggers used for build webhooks above - "kalfda Trigger" no
+longer needs disambiguation in mixed contexts, since the cluster-scoped
+vocabulary no longer mentions triggers at all.)
 
 Trigger
 -------
@@ -1325,7 +1368,7 @@ metadata:
   namespace: foobar
 spec:
   functionRef: foo_processor
-  triggerKind: sqs
+  invocationMode: sqs
   source:
     ref: https://sqs.us-east-1.amazonaws.com/123456789012/foo_processor
   credentialRef:
@@ -1371,7 +1414,7 @@ deletes the SQS message once the function responded successfully).
   zero per-runtime work. Native modes (in-process consumer, no localhost
   hop, batch control) are later per-runtime optimizations; the adapter
   remains the universal fallback.
-* The adapter image is overridable per TriggerKind, so an enterprise can
+* The adapter image is overridable per InvocationMode, so an enterprise can
   substitute one that enforces internal authz or DLQ conventions - the
   platform's natural policy enforcement point, outside both runtimes and
   function repos.
@@ -1382,7 +1425,7 @@ The mode conformance suite
 Each mode's *contract* is specified once, as a per-mode contract document:
 the payload shape at the handler, ack semantics, redelivery policy,
 batching, deadline behavior, and the observability envelope (metrics
-labels, tracing, structured log format) - the TriggerKind CR sketches the
+labels, tracing, structured log format) - the InvocationMode CR sketches the
 knobs; the contract doc is the prose. The conformance suite is the
 contract's executable form, and it is what makes "native support" a
 verifiable claim rather than the runtime author's assertion:
@@ -1401,9 +1444,20 @@ verifiable claim rather than the runtime author's assertion:
   admin tool) running the suite against installed Runtime CRs before
   honoring `native`, falling back to the adapter otherwise - is a later
   hardening step, not MVP.
-* Enterprise-substituted adapter images (per TriggerKind) are certified
+* Enterprise-substituted adapter images (per InvocationMode) are certified
   against the same suite, so a policy-enforcing adapter provably still
   honors the delivery contract.
+
+**Extensions and the suite.** Composed extension sets are *not*
+conformance-tested, deliberately: extensions are data (fragments,
+library sources, eventtype templates) and cannot affect serving behavior
+- the wrapper that the suite exercises is runtime-owned code either way.
+Validation of a composed runtime + extensions stays at build time
+(compatibility lists, fragment schema skew, eventtype coverage - see
+"Missing or invalid runtime/extension configuration"), where failures
+are already precise and per-function. A runtime passing the mode-X
+suite therefore passes it for every extension composition a function may
+choose.
 
 Serving machinery: KEDA everywhere
 ----------------------------------
@@ -1453,7 +1507,7 @@ Autoscaler operator (KEDA) with its HTTP add-on, and the in-cluster git
 server.
 
 The HTTP add-on is the youngest of these dependencies, so its blast
-radius is worth naming: only http-trigger *scale-to-zero* depends on it
+radius is worth naming: only http-mode *scale-to-zero* depends on it
 (queue modes use core, long-supported KEDA scalers), and it sits behind
 the Trigger->workload seam - if it proves insufficient, swapping the
 http mode's machinery (e.g. for Knative Serving / OpenShift Serverless,
@@ -1463,7 +1517,7 @@ implementation change behind that seam, not a contract change. (Note
 that Knative is not free of always-on request-path components either -
 its activator plays the same cold-start buffering role as the
 interceptor.) A per-cluster choice between the two fits the same
-precedent as overridable adapter images per TriggerKind.
+precedent as overridable adapter images per InvocationMode.
 
 Delivery semantics: retry and DLQ
 ---------------------------------
@@ -1474,14 +1528,17 @@ Delivery semantics: retry and DLQ
   by whoever provisions the source;
 * adapter/wrapper-level retry (how often the event is (re)delivered to
   the handler, backoff, what counts as failure): defaults on the
-  TriggerKind, overridable per Trigger;
+  InvocationMode, overridable per Trigger;
 * handler-level retries (in-process, around the user's code): part of the
   mode/wrapper contract.
 
 Trigger-level overrides are expressed in semantic terms (`maxAttempts`,
 `dlq: true`) - not transport terms - so the same override means the same
 thing on SQS and Kafka; the operator projects it onto the right mechanism
-for the transport. DLQs follow a platform convention (`<function>-dlq`)
+for the transport. DLQs follow a platform convention (`<trigger>-dlq`,
+named after the Trigger - not the function - so the convention survives
+the phase-2 many-Triggers-per-function shape; on today's one-Trigger-
+per-function default the names coincide)
 so cleanup and monitoring are uniform; like sources, they are bind-only
 for now - created by the admin tooling (via the same Credential/seam),
 with platform provisioning a possible later exception to bind-only.
@@ -1539,6 +1596,9 @@ Function status conditions (inventory)
 
 `BuildOutdated` (input digests stale), `BuildFailing` (rebuild against
 current runtime inputs is failing - see "Bad inputs" above),
+`ConfigurationInvalid` (kalf.yaml names a runtime/extension/eventtype
+that is missing or incompatible - see "Missing or invalid
+runtime/extension configuration" above),
 `SourceUnauthorized` (credential
 does not permit the source), `GateRevoked` (a gate label was removed
 from the currently-deployed build - see the buildSelector semantics
