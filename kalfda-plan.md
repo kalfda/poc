@@ -308,8 +308,10 @@ kalf create --runtime vendor-go --extension aws --eventtype com.amazonaws.s3.Obj
 ```
 (`--eventtype` is repeatable, once per handled eventtype; `--extension` is
 repeatable and ordered; `--interface`
-selects typed/cloudevents/http, defaulting to `typed`.)
-Would create kalf.yaml and a file for your function code in the current working directory.
+selects typed/cloudevents/http, defaulting to `typed`. The positional
+argument names the function *and* the directory created for it,
+`./foo_processor` - same shape as the usage synopsis below.)
+Would create kalf.yaml and a file for your function code in that directory.
 
 While
 ```
@@ -327,7 +329,8 @@ onto what the Runtime and FunctionBuild CRs would eventually carry.)
 
 A runtime's *toolkit image* is an image with a small contract: a set of
 well-known entry points, built on top of a
-language toolchain image (e.g. `registry.access.redhat.com/hi/go:latest`):
+language toolchain image (e.g. `registry.access.redhat.com/hi/go:latest`
+- `hi` = Red Hat hardened images, not a typo):
 
 * `/bin/create`  - initialize a new function directory: writes the initial
   *user-owned* files (`kalf.yaml` - recording its `apiVersion`, the
@@ -936,7 +939,12 @@ runnable forever) and `--emulate sqs` (run an emulated source - a
 localstack/testcontainers-style container the platform starts and feeds
 - for exercising consumer glue: batching, ack-on-success, redelivery).
 Emulation is a podman-compose concern and deliberately later; the http
-fallback is the contract.
+fallback is the contract. (Naming note: `--mode` and `--interface` are
+orthogonal and the CLI keeps them apart deliberately - `--interface`
+is a *kalf.yaml* concern, the handler shape chosen at `kalf create`
+time; `--mode` is a *run* concern, which wrapper `kalf run` starts. An
+`http`-interface function is ipso facto in http mode - `kalf run` needs
+no `--mode` for it - and `--mode` never changes what user code sees.)
 
 **Hot reload is not MVP.** Fast iteration is `kalf test` (layer-cached)
 plus `kalf run`; a hot-reload loop would be a new toolkit entry point
@@ -1004,10 +1012,11 @@ at-a-glance mass-breakage signal the conditions list is curated for.)
 Two deliberate non-features:
 
 * **No skip knob.** Neither the operator's fan-out rebuilds nor seeded
-  deployments may skip tests - the fleet-protection property is the
-  point of running them. If iterating on build mechanics ever demands
-  it, the narrow honest shape is a `skipTests` flag on *user-created*
-  candidate builds only, never on operator-created ones; not MVP.
+  deployments may skip tests - the fleet-protection property (see
+  above) is the point of running them. If iterating on build mechanics
+  ever demands it, the narrow honest shape is a `skipTests` flag on
+  *user-created* candidate builds only, never on operator-created
+  ones; not MVP.
 * **No test-result aggregation.** Test output lives in the build logs
   (`oc get pipelinerun -l kalfda.org/function=...`); the FunctionBuild
   status carries pass/fail, not reports. Dashboards can be layered on
@@ -1259,6 +1268,19 @@ live, not in Tekton-internal config - and webhooks are, deliberately,
 only an optimization to trigger reconciliation sooner (the same
 philosophy as the rebuild rule). Tekton stays dumb: it only ever runs
 PipelineRuns for FunctionBuilds that already exist.
+
+**Webhook trust: an optimization, so it is treated like one.** The
+endpoint authenticates the git server (a shared secret or
+service-account token) and is network-restricted to the git server's
+namespace - but it is trusted *nowhere else*: the operator never acts
+on the webhook's claimed branch or SHA, treating the event as nothing
+more than a hint to re-read the repository's actual refs and reconcile
+from observation. A webhook naming a nonexistent SHA is a no-op, not
+an error worth surfacing; a forged or replayed webhook (the residual
+risk if the secret leaks) can cause at most a wasted reconcile. Who
+may push to the repositories - the git server's own access control -
+is the git plane's business (see git-poc/), deliberately not restated
+here.
 
 **Which branches build: derived from the deployments, not configured.**
 A `buildSelector` names a branch; the union of live selectors across a
@@ -1817,6 +1839,17 @@ manager (or the `kalfda.org/promotion-reason` annotation convention).
 The ring is capped to keep status bounded - full history lives in the
 API server audit log and the FunctionBuild CRs; the ring only answers
 "what happened recently, and why".
+
+Mass rebuilds are also where the roll log meets write amplification: a
+fleet-wide input change rolls every affected deployment at once, and
+each roll is a status write. The operator's mass-rebuild pacing (see
+"Rebuild detection") exists for exactly this shape and covers both
+costs with one mechanism: PipelineRuns *and* the resulting deployment
+reconciles are emitted in bounded waves, not all-at-once, so the API
+server sees a paced stream of small writes rather than a burst. Writes
+are also naturally self-limiting: only deployments that actually roll
+are written, and a rebuild that fails tests or validation rolls
+nothing.
 
 Note the trap the roll log and the gate design close: "staging was green
 on Tuesday" does not by itself mean prod will run what staging ran - a
@@ -2377,22 +2410,33 @@ Phased rollout
 Function status conditions (inventory)
 --------------------------------------
 
-`BuildOutdated` (input digests stale), `BuildFailing` (rebuild against
-current runtime inputs is failing - see "Bad inputs" above),
-`TestFailing` (the build's unit tests are failing - see "Testing"
-above; same source revision plus new input digests plus newly failing
-tests points at a poisoned input),
-`ConfigurationInvalid` (on the Function: kalf.yaml names a
-runtime/extension/eventtype that is missing or incompatible - see
-"Missing or invalid runtime/extension configuration" above; on the
-FunctionDeployment: a required config key has no source - see
-"Required configuration"),
-`SourceUnauthorized` (credential
-does not permit the source), `GateRevoked` (a gate label was removed
-from the currently-deployed build - see the buildSelector semantics
-above), `CredentialInvalid` (a FunctionDeployment's referenced Credential
-is missing, not permitted for the function, or conflicts with another of
-the same kind - see "Credentials and policy"), plus Trigger-status conditions for delivery health. (Observed kalf.yaml config is reflected in Function status, not
-as a condition - there is nothing to drift against.) Keep this list
-curated - conditions are the platform's user-facing contract.
+Function status conditions:
+
+* `BuildOutdated` (input digests stale),
+* `BuildFailing` (rebuild against current runtime inputs is failing -
+  see "Bad inputs" above),
+* `TestFailing` (the build's unit tests are failing - see "Testing"
+  above; same source revision plus new input digests plus newly failing
+  tests points at a poisoned input),
+* `ConfigurationInvalid` (kalf.yaml names a runtime/extension/eventtype
+  that is missing or incompatible - see "Missing or invalid
+  runtime/extension configuration" above),
+* `SourceUnauthorized` (credential does not permit the source).
+
+FunctionDeployment status conditions:
+
+* `ConfigurationInvalid` (a required config key has no source - see
+  "Required configuration"),
+* `GateRevoked` (a gate label was removed from the currently-deployed
+  build - see the buildSelector semantics above),
+* `CredentialInvalid` (a referenced Credential is missing, not permitted
+  for the function, or conflicts with another of the same kind - see
+  "Credentials and policy").
+
+Trigger status carries delivery-health conditions (adapter vs native
+mode, credential resolution, source health). (Observed kalf.yaml config
+is reflected in Function status, not as a condition - there is nothing
+to drift against.) Keep these lists curated - conditions are the
+platform's user-facing contract, and which CR each lives on is part of
+that contract.
 
