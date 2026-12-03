@@ -58,16 +58,22 @@ A developer wants to implement a function (running on an in-house openshift clus
 First let's check what function runtimes are available on the cluster
 ```
 $ oc get runtimes.kalfda.org
-RUNTIME             LANGUAGE
-vendor-go:2.0       go
-vendor-java:2.0     java
-vendor-go:2.1       go
-vendor-go-aws:2.1   go
-acme-go             go
+RUNTIME         LANGUAGE
+vendor-go:2.0   go
+vendor-go:2.1   go
+vendor-java:2.0 java
+...
+
+$ oc get extensions.kalfda.org
+NAME      RUNTIMES              EVENTTYPES
+aws       vendor-go,vendor-java com.amazonaws.s3.*
+acme      vendor-go,vendor-java com.acme.*
 ...
 ```
 
-Shows various versions of a vendor-provided runtimes, and a custom enterprise provided runtime (acme). (these Runtimes are cluster-scoped CRDs on the cluster)
+Shows versions of the vendor-provided runtimes, and Extensions - the
+vendor's `aws` extension and the company's own `acme` extension (both
+cluster-scoped CRDs on the cluster).
 
 ```
 $ oc get eventtypes.kalfda.org
@@ -124,34 +130,46 @@ it is a handler shape (what user code sees).)
 
 Which runtimes can *parse* which eventtypes - and which handler
 interfaces they implement - is a per-runtime support matrix declared in
-the Runtime CR (see below). If a runtime does not support a requested
+the Runtime CR, extended per-function by the extensions kalf.yaml selects
+(see below). If a runtime (or its composed extensions) does not support a
+requested
 eventtype, the generic fallback is the `cloudevents` interface (the
 generic CloudEvent passed to
 the function).
 
-The Runtime CR specifies the image (or images), and the instructions (Containerfile?) required to materialize and build a function. Usually it will be a single image, but can be multiple, e.g.
+The Runtime CR specifies the images (the toolkit image carrying the
+materialization/build logic and the minimal final base image) and the
+build Containerfile. Typically it is built on a language toolchain image,
+e.g. `registry.access.redhat.com/ubi9/go` for building the sources, some
+`vendor.com/kalfda-go-runtime` toolkit image that contains the
+materialization logic, and a minimal final base image into which the
+built binary is copied.
 
-Using registry.access.redhat.com/hi/go:latest for building the go sources, some vendor.com/kalfda-go-runtime image that contains the materialization logic (perhaps in source form, relying on the registry.access.redhat.com/hi/go:latest to build it), and then a registry.access.redhat.com/hi/core-runtime:latest to use as the final runtime image (into which a built binary is copied)
+Extensions are *data images*, not runtimes: an Extension CR points at an
+image whose content lives under a well-known root (`/opt/kalfda`) -
+typically a dependency fragment and eventtype templates - and declares
+which runtimes it is compatible with and which eventtypes it offers
+(e.g. the `aws` extension carries the S3 eventtype templates and the AWS
+dependency fragments; the `acme` extension carries the acme eventtypes,
+libraries and perhaps APIs to internal acme services). Which extensions
+a function uses is declared in kalf.yaml - the function, not the
+runtime, composes them (two functions on the same runtime can use
+different extension sets). There is deliberately no runtime-inheritance
+mechanism (`acme-go extending vendor-go` is instead: acme publishes an
+Extension; functions on `vendor-go` select it).
 
-A custom runtime may extend the process to also add custom source modules, libraries or binaries.
-
-Here, the vendor provides the handler interfaces and the core eventtype
-templates in the core "vendor-go" runtime, and the AWS event-type
-templates and glue in a "vendor-go-aws" runtime (there may perhaps be a mechanism for runtimes to
-"extend" another runtime (inheriting their images, and just hooking up an
-additional image containing additional sources and extending the original
-materialization logic)
-
-The company also maintains its own extension image "acme-go", providing the acme event-type templates and glue and perhaps includes additional libraries (e.g. which perhaps provides APIs to some internal acme services), which is built on top of vendor-go-aws (and thus also supports everything that the base runtime supports.
-
-The Runtime CR declares, alongside its image inputs and Containerfile, three
+The Runtime CR declares, alongside its image inputs and build
+Containerfile, three
 support lists: `eventTypes` (which payload contracts it can parse /
-materialize typed handlers for), `interfaces` (which handler interfaces
+materialize typed handlers for out of the box - extensions can *add*
+more, so a function's effective eventtype support is runtime + kalf.yaml's
+extensions, validated at build time), `interfaces` (which handler interfaces
 it implements: `typed`, `cloudevents`, `http`), and `triggers` (which
 delivery modes it implements *natively* - e.g. `sqs: native` vs
 `kafka: adapter` - a "native" claim being a passed conformance-suite
 version, see "Adapters" and "The mode conformance suite" below); plus
-the kalf.yaml schema versions it understands (see the authority rule).
+the kalf.yaml and fragment schema versions it understands (see the
+authority rule).
 A runtime can be great at parsing S3 events without implementing
 any SQS consumer glue - the adapter fills that gap.
 
@@ -203,7 +221,8 @@ A Function CR can also be created with an existing git repository
       name: ...
 ``` 
 
-Note what the Function spec does *not* contain: no runtime, no handler
+Note what the Function spec does *not* contain: no runtime, no
+extensions, no handler
 interface, no eventtypes, no template configuration, not even a
 create-time "seed". That lives in
 kalf.yaml, in the repository - see the authority rule below. There are
@@ -217,9 +236,9 @@ two ways a new function comes into existence:
 
 The materialization and building process:
 
-The core principle is that the committed source code of a function never contains any explicit versions (no go.mods, pom.xmls ...) and no boilerplate code (e.g. the http server bits). The source code contains a kalf.yaml, which is the *single source of truth* for everything that affects materialization: the runtime reference, the handler interface, and the list of eventtypes (the template configuration).
+The core principle is that the committed source code of a function never contains any explicit versions (no go.mods, pom.xmls ...) and no boilerplate code (e.g. the http server bits). The source code contains a kalf.yaml, which is the *single source of truth* for everything that affects materialization: the runtime reference, the ordered list of extensions, the handler interface, and the list of eventtypes (the template configuration).
 
-Authority rule: kalf.yaml is authoritative *because it travels with the code that is actually built* - there is no second copy to disagree with. The operator reads kalf.yaml from the repository and reflects it into the Function CR status (observed runtime, observed interface, observed eventtypes, observed source revision), Flux-style. Changing the runtime, interface or eventtypes means editing kalf.yaml and pushing; the platform follows the repo. Per-build and per-deployment overrides (if ever needed) belong to FunctionBuild and FunctionDeployment respectively - never to the Function CR. Everything that must not trigger a rebuild (concrete source binding, delivery options, credentials) lives in the Trigger, outside the repo entirely.
+Authority rule: kalf.yaml is authoritative *because it travels with the code that is actually built* - there is no second copy to disagree with. The operator reads kalf.yaml from the repository and reflects it into the Function CR status (observed runtime, observed extensions, observed interface, observed eventtypes, observed source revision), Flux-style. Changing the runtime, extensions, interface or eventtypes means editing kalf.yaml and pushing; the platform follows the repo. Per-build and per-deployment overrides (if ever needed) belong to FunctionBuild and FunctionDeployment respectively - never to the Function CR. Everything that must not trigger a rebuild (concrete source binding, delivery options, credentials) lives in the Trigger, outside the repo entirely.
 
 kalf.yaml is parsed by three consumers that version independently of each
 other - the operator, the runtime's `/bin/materialize`, and the `kalf`
@@ -246,14 +265,15 @@ To develop the functions locally, a CLI tool `kalf` can be used to materialize t
 ```
 kalf materialize
 ```
-would use the current kubeconfig to fetch and cache the runtime CR
-(to allow offline-usage, the kalf tool may use a local repository of the runtimes configurations. It should be able to do the materialization itself (by invoking the process as described by the Runtime, using its container images)
+would use the current kubeconfig to fetch and cache the runtime and extension CRs
+(to allow offline-usage, the kalf tool may use a local repository of the runtimes and extensions configurations. It should be able to do the materialization itself (by invoking the process as described by the Runtime, using its container images)
 
 kalf tool could also be used to create the function from scratch:
 ```
-kalf create --runtime acme-go --eventtype com.amazonaws.s3.ObjectCreated foo_processor
+kalf create --runtime vendor-go --extension aws --eventtype com.amazonaws.s3.ObjectCreated foo_processor
 ```
-(`--eventtype` is repeatable, once per handled eventtype; `--interface`
+(`--eventtype` is repeatable, once per handled eventtype; `--extension` is
+repeatable and ordered; `--interface`
 selects typed/cloudevents/http, defaulting to `typed`.)
 Would create kalf.yaml and a file for your function code in the current working directory.
 
@@ -277,7 +297,8 @@ language toolchain image (e.g. `registry.access.redhat.com/hi/go:latest`):
 
 * `/bin/create`  - initialize a new function directory: writes the initial
   *user-owned* files (`kalf.yaml` - recording its `apiVersion`, the
-  runtime, the handler interface and the eventtype list - and one handler
+  runtime, the ordered extension list, the handler interface and the
+  eventtype list - and one handler
   stub per eventtype, from runtime-owned templates). It must refuse to
   overwrite existing user files, and it
   deliberately does NOT materialize - materialization happens at build
@@ -310,71 +331,67 @@ language toolchain image (e.g. `registry.access.redhat.com/hi/go:latest`):
   (see below), so tooling never has to run the image to learn runtime
   facts.
 
-The important property: all input images (the final base runtime image,
-the toolkit image, any managed-library images) are *runtime-owned*
-state, exactly like dependency versions. Functions never record them - not
-in `kalf.yaml`, not in the Function CR spec. A security update is therefore
-always just: rebuild whichever runtime input image changed (which picks up
-fresh toolchain/base images and fresh pinned dependencies) and rebuild the
-functions. No function repository ever needs to change.
+The important property: all input images (the toolkit image, the final
+base image, and the extension images a function composes) are
+*platform-owned* state - declared in the Runtime and Extension CRs,
+resolved to digests by the platform - exactly like dependency versions.
+Functions never record them - not in `kalf.yaml` (which names extensions,
+never images), not in the Function CR spec. A security update is therefore
+always just: rebuild whichever runtime or extension input image changed
+(which picks up fresh toolchain/base images and fresh pinned
+dependencies) and rebuild the functions. No function repository ever
+needs to change.
 
-Building a function is done from a single multi-stage Containerfile
-provided by the Runtime (the build never depends on function-specific
-build instructions). A runtime is not necessarily a single image - it is a *graph
-of named input images* plus the Containerfile that composes them. The
-Runtime CR declares the list of named image inputs; the Containerfile
-references them by name (one `ARG` per input). Roles like "toolkit" or
-"final base" are conventions of the runtime's Containerfile, not enforced
-by the platform.
+Building a function is done from a single multi-stage Containerfile that
+is *composed at build time from two parts* (the build never depends on
+function-specific build instructions):
 
-A simple runtime (single image doing materialize+build, plus a minimal final
-base):
+* a **platform-rendered materialization preamble**, identical for every
+  runtime and function: one stage per extension image (copying its
+  `/opt/kalfda` content into
+  `/src/.kalfda/managed/<order>-<name>/` of the source tree), followed by
+  the `src` stage (copy the committed sources on top, then run the
+  runtime's `/bin/materialize`). Extensions are data - they never touch a
+  Containerfile; the ordering and the copy-root convention are
+  platform-owned.
+* the **runtime-authored build Containerfile**, concatenated after the
+  preamble. Its contract is small: *it may assume a completed `src` stage
+  with the fully-materialized tree at `/src`, and defines everything from
+  there down* - the build stage(s), the final base image, the artifact
+  copy, the entrypoint. This is the part that is genuinely
+  language-specific and where runtimes keep full flexibility.
+
+The seam between the two parts ("a `src` stage exists at `/src`;
+extension content arrives at `.kalfda/managed/<order>-<name>/`") is a
+platform-versioned contract, evolved additively with the same skew
+discipline as fragment schemas.
+
+A simple Go runtime's build Containerfile (the whole thing the runtime
+author writes):
 
 ```
-ARG toolkit      # e.g. vendor.com/kalfda-go-runtime
 ARG base         # e.g. registry.access.redhat.com/hi/core-runtime
 
-FROM ${toolkit} AS src            # 1. fresh materialization always applied
-COPY . /src/                      #    on top of the committed (boilerplate-
-RUN /bin/materialize /src         #    free) function sources
-
-FROM ${toolkit} AS build          # 2. compile with the runtime's build
-COPY --from=src /src /src         #    logic
+FROM src AS build              # 'src' comes from the platform preamble
 RUN /bin/build /src
 
-FROM ${base}                       # 3. only the artifact goes into the
+FROM ${base}                    # only the artifact goes into the
 COPY --from=build /src/bin/function /bin/function   # minimal managed base
 EXPOSE 8080
 USER 1001
 ENTRYPOINT ["/bin/function"]
 ```
 
-A composite runtime - e.g. an enterprise Java runtime built on a vendor
-OpenJDK base, with independently-versioned managed libraries, each
-contributing dependency fragments that the materialization merges into the
-generated (runtime-owned) root `pom.xml`:
+An enterprise Java runtime's build Containerfile - built on a vendor
+OpenJDK base; its managed libraries are baked into the toolkit image (the
+toolkit image *is* the runtime's curated dependency set), and
+independently-versioned library teams ship *extensions* that functions
+compose via kalf.yaml:
 
 ```
 ARG base            # e.g. registry.access.redhat.com/ubi9/openjdk-21
-ARG toolkit         # vendor.example/kalfda-java-runtime:2.1
-ARG lib_messaging   # registry.acme.example/lib-messaging:1.4
-ARG lib_persistence # registry.acme.example/lib-persistence:2.0
 
-FROM ${lib_messaging} AS lib_messaging
-FROM ${lib_persistence} AS lib_persistence
-
-FROM ${toolkit} AS src
-COPY . /src/
-# Managed library inputs are materialized into the source tree *before*
-# /bin/materialize runs, so it can merge their dependency fragments
-# into the generated pom.xml - and so the "src" target (below) yields
-# a complete, IDE-ready tree.
-COPY --from=lib_messaging /opt/lib /src/.kalfda/managed/messaging
-COPY --from=lib_persistence /opt/lib /src/.kalfda/managed/persistence
-RUN /bin/materialize /src
-
-FROM ${toolkit} AS build
-COPY --from=src /src /src
+FROM src AS build
 RUN /bin/build /src
 
 FROM ${base}
@@ -384,45 +401,63 @@ USER 185
 ENTRYPOINT ["java", "-jar", "/app/quarkus-run.jar"]
 ```
 
-Each library team bumps their own image on their own cadence; the
-runtime's Containerfile defines *how* the inputs compose, but not *when*.
-Image inputs are referenced by *name*, never by position, so the
-Containerfile stays stable when inputs are added or removed, and so
-extension runtimes can inherit image lists cleanly (see below). Input
-names must be valid ARG identifiers (e.g. `lib_messaging`, not
+And the platform preamble those get concatenated onto, for a function
+using two extensions (rendered by the operator / `kalf` from the Runtime
+CR, the Extension CRs and kalf.yaml's ordered extension list):
+
+```
+ARG toolkit        # from the Runtime CR
+ARG ext_1          # one per extension, from kalf.yaml's ordered list
+ARG ext_2
+
+FROM ${ext_1} AS ext_1
+FROM ${ext_2} AS ext_2
+
+FROM ${toolkit} AS src
+COPY . /src/
+# Extension inputs are materialized into the source tree *before*
+# /bin/materialize runs, so it can merge their dependency fragments
+# into the generated pom.xml - and so the "src" target (below) yields
+# a complete, IDE-ready tree.
+COPY --from=ext_1 /opt/kalfda /src/.kalfda/managed/1-aws
+COPY --from=ext_2 /opt/kalfda /src/.kalfda/managed/2-acme
+RUN /bin/materialize /src
+
+# ... the runtime's build Containerfile is concatenated here
+```
+
+Image inputs are referenced by *name*, never by position, and input
+names must be valid ARG identifiers (e.g. `ext_1`/`lib_messaging`, not
 `lib-messaging` - Containerfile ARG names cannot contain hyphens).
 
 This guarantees consistency: materialization is a necessary part of every
 build (a function is *never* built from its committed sources alone, but
 always from fresh-materialized-tree-on-top-of-sources), and the build
-steps are fully determined by the current runtime inputs.
+steps are fully determined by the current runtime and extension inputs.
 
-Runtime extensions (e.g. `acme-go` extending `vendor-go-aws`) inherit the
-parent runtime's image list, adding or overriding entries *by name*.
-Containerfile inheritance is deliberately *not* text-level composition:
-an extension carries a full Containerfile that re-states the parent's
-stages (as in the PoC) - duplication, but explicit and reviewable.
-Platform tooling will lint extensions against their declared base runtime
-(image-input compatibility, the `src`-stage contract, fragment schema) and
-flag drift when the base's Containerfile changes. If the duplication
-proves painful in practice, a declarative Containerfile-composition
-mechanism (named insertion points in the base) is the planned evolution -
-but it is not needed for the MVP.
+There is deliberately **no runtime inheritance mechanism** - neither of
+image lists nor of Containerfiles. The earlier design (an `acme-go`
+runtime extending `vendor-go-aws`, restating its Containerfile, with
+drift linting as the mitigation) is replaced entirely: acme publishes an
+`acme` Extension CR; functions on `vendor-go` compose it via kalf.yaml.
+The only inheritance that remains is ordinary image inheritance: a
+*runtime* extension (see below) derives its toolkit image `FROM` a parent
+toolkit.
 
-The extension model: fragments vs. runtime extensions
------------------------------------------------------
+The extension model: extensions (data) vs. runtime extensions (code)
+---------------------------------------------------------------------
 
 (Validated in the PoC: `runtimes/quarkus-maven` + the
-`runtimes/quarkus-maven-aws` fragment extension - see materialization-poc/.)
+`runtimes/quarkus-maven-aws` fragment extension - see materialization-poc/.
+The PoC models the extension as a composed runtime; the CRD design below
+makes it a separate, function-selected Extension CR.)
 
-Enterprise extensions come in two kinds, and the distinction matters:
-
-**Fragment extensions (data).** An extension that only adds managed
-libraries (BOMs, dependencies, properties, configuration fragments,
-event-type templates) ships a *declarative fragment* inside its image -
-never a script. The base runtime defines a versioned fragment schema and
-owns the merge logic in its `/bin/materialize`. Example: an aws extension of
-a Quarkus/Funqy runtime ships:
+**Extensions (data).** An Extension CR points at an image that only adds
+managed libraries (BOMs, dependencies, properties, configuration
+fragments, event-type templates) - a *declarative fragment* inside its
+image, never a script. The base runtime defines a versioned fragment
+schema and owns the merge logic in its `/bin/materialize`. Example: an
+`aws` extension of a Quarkus/Funqy runtime ships:
 
 ```
 /opt/kalfda/fragment.yaml      # in the aws extension image
@@ -435,24 +470,44 @@ dependencies:  # -> merged into the generated <dependencies>
   - io.quarkiverse.amazonservices:quarkus-amazon-s3
 ```
 
-The extension's Runtime CR composes it with the base runtime's toolkit
-image (reused unchanged), materializing the fragment into
-`.kalfda/managed/aws_lib/` in the Containerfile's `src` stage. The *base*
-runtime's `/bin/materialize` then merges every materialized fragment into
-the generated `pom.xml`, with centralized, deterministic semantics:
+An Extension is a separate cluster-scoped CRD (not a field of the
+Runtime CR), and the *function* selects which extensions it uses, in an
+ordered list, in kalf.yaml - two functions on the same runtime can use
+different extension sets (smaller dependency surface, faster builds,
+less CVE exposure per function). The platform's materialization preamble
+copies each selected extension's `/opt/kalfda` content into
+`.kalfda/managed/<order>-<name>/` in the `src` stage (see above); the
+*base* runtime's `/bin/materialize` then merges every materialized
+fragment into the generated `pom.xml`, with centralized, deterministic
+semantics:
 
 * entries ordered by `groupId:artifactId` across all fragments
 * deduplicated by `groupId:artifactId`
 * the same coordinate with different versions in different fragments is
   a *hard error* - never silent last-writer-wins
-* fragments declare their schema `apiVersion`; the resolver validates it
-  against the base runtime's supported fragment schema version and
-  hard-fails on skew, so an old extension image composed with a new base
-  runtime is a visible error, not a silent mis-merge
+* fragments declare their schema `apiVersion`; it is validated against
+  the base runtime's supported fragment schema version and hard-fails on
+  skew, so an old extension image composed with a new base runtime is a
+  visible error, not a silent mis-merge
+* the kalf.yaml extension list is ordered; ordering only matters for
+  same-path content collisions (e.g. two extensions shipping a template
+  for the same eventtype - explicit last-wins, documented), never for
+  the fragment merge itself
+
+Compatibility is declared on the Extension CR and validated at build
+time (a `BuildFailing` with a clear message - "extension `aws` does not
+support runtime `vendor-go`" - rather than a silent mis-materialization):
+an Extension lists the runtimes (or runtime families, via the fragment
+schema version) it is compatible with, and the eventtypes it offers. The
+effective eventtype support of a function is thus runtime + kalf.yaml's
+extensions; an eventtype whose template is found in neither is a hard
+error that names the extension that would provide it.
 
 Version pinning stays where it belongs: the Quarkus platform version is
 pinned by the base runtime's toolkit image, the AWS BOM version by the
-aws extension image, and neither ever appears in a function repository.
+`aws` extension image, and neither ever appears in a function repository
+(kalf.yaml names extensions, never images or versions - extension images
+resolve to digests like runtime inputs, see the rebuild rule below).
 
 Why fragments rather than per-extension grafting scripts: with N
 extensions editing the same generated `pom.xml`, script composition order
@@ -461,13 +516,18 @@ on top of sources" cannot be guaranteed; and every extension would be
 able to execute arbitrary code inside every function build. The rule:
 **extensions are data; runtimes are code.**
 
-**Runtime extensions (code).** When an extension genuinely needs new
-materialization *behavior* (not just new dependencies) - e.g. generating
-event-source glue for SQS - it derives a new toolkit image `FROM` the
-base runtime's, inheriting its entry points, templates and fragment
-merge logic. Runtime-extension authorship is reserved for runtime owners
+**Runtime extensions (code).** When new materialization *behavior* (not
+just new dependencies) is genuinely needed - e.g. generating event-source
+glue for SQS - the fix is a new *runtime*: a toolkit image derived
+`FROM` a base runtime's toolkit, inheriting its entry points, templates
+and fragment merge logic, published as its own Runtime CR that functions
+select in kalf.yaml. Runtime authorship is reserved for runtime owners
 (the vendor / the enterprise platform team); ordinary library teams ship
-fragment extensions only.
+Extensions (data) only. Note the consequence: with extensions being
+function-selected, a shop's "blessed composition" (previously the
+`acme-go` runtime) is no longer a platform mechanism - it is UX: a
+console default or a `kalf create` template that pre-fills kalf.yaml's
+extension list.
 
 A useful forcing function for the boundary: if two extensions' needs
 cannot be expressed as fragments, the fix is to grow the base runtime's
@@ -488,37 +548,43 @@ Local development: the `src` target
 ----------------------------------
 
 (The PoC initially ran `/bin/materialize` with a volume mount for `kalf
-materialize` - but that breaks for composite runtimes: the managed library
-inputs only exist as separate images, reachable solely via multi-stage
+materialize` - but that breaks for functions composing extension
+inputs: they
+only exist as separate images, reachable solely via multi-stage
 `COPY --from` during a build, so a bare `/bin/materialize` run could neither
 materialize them into the tree nor merge them into the generated
 dependency manifest. The local tree would be incomplete for IDEs. This
 has been fixed in the PoC - see materialization-poc/ - via the mechanism
 below.)
 
-There is exactly one convention beyond "the Runtime brings a
-Containerfile": every runtime's Containerfile must expose a targetable
-stage named `src` that ends with the fully-materialized source tree at
-`/src` - with all managed inputs already materialized (see the composite
-example above: the `COPY --from` of library inputs happens *inside* the
-`src` stage, before `/bin/materialize` runs).
+There is exactly one convention beyond the two-part Containerfile
+contract above: the composed Containerfile exposes a targetable stage
+named `src` that ends with the fully-materialized source tree at `/src`
+- with all managed inputs already materialized (the platform preamble's
+`COPY --from` of extension inputs happens *inside* the `src` stage,
+before `/bin/materialize` runs). With the split contract, the local
+tooling no longer needs a runtime-specific Containerfile at all for the
+common case - it renders the same preamble the operator renders and
+concatenates the runtime's build Containerfile.
 
 With that, local development needs no separate code path:
 
-* `kalf materialize` = `podman build --target src` (build context = the
-  function checkout, one `--build-arg` per named image input, resolved
-  from the Runtime CR / local runtime cache), then export the resulting
+* `kalf materialize` = `podman build --target src` of the *composed*
+  Containerfile (build context = the
+  function checkout, one `--build-arg` per named image input - toolkit,
+  base, extensions - resolved
+  from the Runtime/Extension CRs / local cache), then export the resulting
   `/src` back over the checkout (`podman create` + `podman cp`). The
   developer's IDE gets the complete tree: user code, generated
   boilerplate, and all managed library sources under `.kalfda/managed/`.
   Because it literally runs the same Containerfile stages the on-cluster
   build runs, local and cluster materialization are byte-identical *by
-  construction* - for any composite runtime, without the runtime author
-  writing any local-dev-specific logic.
+  construction* - for any runtime/extension composition, without the
+  runtime author writing any local-dev-specific logic.
 * `kalf create` = run `/bin/create`, which writes *only* the
   git-committable user-owned files: `kalf.yaml` - recording the selected
-  runtime name, passed explicitly since composite runtimes share a
-  toolkit image - and a handler stub. It deliberately does NOT materialize:
+  runtime and ordered extension list, passed explicitly since the toolkit
+  cannot infer them from kalf.yaml alone - and a handler stub. It deliberately does NOT materialize:
   this is exactly the file set the operator pushes to a newly provisioned
   git repository when seeding it via a `FunctionRequest` -
   nothing generated is ever committed, the tree is always re-materialized
@@ -571,21 +637,24 @@ implicit:
 The local CLI (`kalf`) stays a thin wrapper around podman:
 
 ```
-kalf create --runtime acme-go --eventtype com.amazonaws.s3.ObjectCreated foo_processor
-              # (--eventtype repeatable, --interface typed|cloudevents|http)
-kalf materialize # podman build --target src of the runtime's
+kalf create --runtime vendor-go --extension aws \
+              --eventtype com.amazonaws.s3.ObjectCreated foo_processor
+              # (--eventtype repeatable, --extension repeatable/ordered,
+              #  --interface typed|cloudevents|http)
+kalf materialize # podman build --target src of the composed
                 # Containerfile + export of /src into the checkout
                 # (manifest-guarded - see "Export safety" above)
-kalf build      # podman build of the runtime's Containerfile (ARGs
-                # resolved from the Runtime CR fetched via the
+kalf build      # podman build of the composed Containerfile (ARGs
+                # resolved from the Runtime/Extension CRs fetched via the
                 # kubeconfig, or its local runtime cache)
 ```
 
 On the cluster, the same contract maps onto the CRs: the Runtime CR
-specifies the named image inputs and the Containerfile; kalf.yaml (in the
-function repository) specifies the runtime and template configuration -
-never any image versions; each FunctionBuild records the resolved inputs
-it actually used.
+specifies the toolkit/base images and the build Containerfile; Extension
+CRs specify extension images; kalf.yaml (in the function repository)
+specifies the runtime, the ordered extension list and the template
+configuration - never any image versions; each FunctionBuild records the
+resolved inputs it actually used.
 
 Building function images on the cluster (Tekton)
 --------------------------------------------------
@@ -595,22 +664,24 @@ operator), driven entirely by the kalfda operator. The user never touches
 Tekton resources directly.
 
 The operator ships one cluster-installed Pipeline and its Tasks
-(`git-clone`, a buildah task building the runtime's Containerfile, a push
+(`git-clone`, a buildah task building the composed Containerfile, a push
 task). For each FunctionBuild, the operator emits a PipelineRun.
-Since the Containerfile lives in the Runtime CR (not in the function's
-git repository), the operator renders it and writes it into the shared
-build workspace as an explicit step of the PipelineRun; the buildah task
+The Containerfile is composed at PipelineRun-creation time - the
+platform-rendered materialization preamble (from the Runtime CR, the
+Extension CRs and kalf.yaml's ordered extension list) concatenated with
+the runtime's build Containerfile - and written into the shared build
+workspace as an explicit step of the PipelineRun; the buildah task
 then builds it with one `--build-arg` per named image input. Per run:
 
-* The Function controller resolves the runtime's named image inputs from
-  the Runtime CR, resolves each tag to a *digest* at PipelineRun-creation
-  time, and pins the PipelineRun parameters to those digests. Tags (e.g.
-  `:latest`, `:2.1`) never float inside the build itself, so each build is
-  reproducible and the recorded input digests are guaranteed to match what
-  was actually pulled.
-* The build runs the exact same Containerfile that `kalf build` uses
-  locally (byte-identical materialization/build logic, one `ARG` per named
-  image input).
+* The Function controller resolves the runtime's and the function's
+  extensions' image inputs, resolves each tag to a *digest* at
+  PipelineRun-creation time, and pins the PipelineRun parameters to those
+  digests. Tags (e.g. `:latest`, `:2.1`) never float inside the build
+  itself, so each build is reproducible and the recorded input digests
+  are guaranteed to match what was actually pulled.
+* The build runs the exact same composed Containerfile that `kalf build`
+  uses locally (byte-identical materialization/build logic, one `ARG`
+  per named image input).
 * The push step pushes to the configured registry (see below) with an
   immutable tag (e.g. `:<git-sha>` or `:<pipeline-run-name>`); there is no
   floating tag - FunctionDeployments reference builds by digest, and old
@@ -634,19 +705,19 @@ sooner):
 
 * A small runtime-input resolver controller periodically (or on ImageStream
   tag updates, when inputs are imported as ImageStreams) resolves each
-  Runtime's image inputs and records the digests in the Runtime CR status:
+  Runtime's and each Extension's image inputs and records the digests in
+  the respective CR status:
 
 ```
-Runtime/acme-java status:
+Runtime/vendor-java status:
   resolvedImages:
     - name: base
       ref: registry.access.redhat.com/ubi9/openjdk-21@sha256:abc...
     - name: toolkit
       ref: vendor.example/kalfda-java-runtime@sha256:111...
-    - name: lib_messaging
-      ref: registry.acme.example/lib-messaging@sha256:def...
-    - name: lib_persistence
-      ref: registry.acme.example/lib-persistence@sha256:456...
+
+Extension/aws status:
+  resolvedImage: vendor.example/kalfda-java-aws-ext@sha256:def...
 ```
 
 * Each FunctionBuild CR records the digests actually used for that build
@@ -658,27 +729,33 @@ FunctionBuild/foo_processor-8f2ab status:
   sourceRevision:
     sha: abc123...
     kalf:                       # kalf.yaml as observed at build time
-      runtime: acme-java
+      runtime: vendor-java
+      extensions: [aws, acme]   # ordered, as declared in kalf.yaml
       interface: typed
       eventtypes:
         - com.acme.OrderCreated
   image: image-registry.openshift-image-registry.svc:5000/foobar/foo_processor@sha256:789...
-  inputs:
-    base: sha256:abc...
-    toolkit: sha256:111...
-    lib_messaging: sha256:def...
-    lib_persistence: sha256:456...
+  inputs:                       # resolved runtime + extension inputs
+    runtime:
+      base: sha256:abc...
+      toolkit: sha256:111...
+    extensions:
+      aws: sha256:def...
+      acme: sha256:456...
   pipelineRun: foo_processor-8f2ab
 ```
 
-* Reconcile rule: **rebuild iff `Runtime.status.resolvedImages` differs
-  from the inputs of the Function's latest successful build on that
-  source revision**
+* Reconcile rule: **rebuild iff the resolved input digests of the
+  function's runtime *or of any of its kalf.yaml-declared extensions*
+  differ from the inputs of the Function's latest successful build on
+  that source revision**
   (or the source revision changed). This is the CVE/mass-rebuild story:
-  when any single input image of a runtime is updated (e.g. the
-  `lib_messaging` team ships a patched dependency set, or a new OpenJDK
-  base), every Function built on that runtime is automatically identified
-  as outdated and a new FunctionBuild is created. During such mass
+  when any single input image is updated (e.g. the `aws` extension team
+  ships a patched dependency set, or a new OpenJDK base), every Function
+  built with it is automatically identified
+  as outdated and a new FunctionBuild is created. Note that an extension
+  update fans out only to the functions that actually use it - a
+  consequence of extensions being function-selected. During such mass
   rebuilds, Functions surface a `BuildOutdated` condition so users can see
   *why* their function is being rebuilt.
 * Failed builds never roll the implicit FunctionDeployment: it stays on
@@ -705,8 +782,9 @@ scariest operation in the system, so the recovery paths are explicit:
 oc get functionbuilds -l kalfda.org/function=foo_processor \
    -o jsonpath='{range .items[*]}{.status.inputs}{"\n"}{end}'
 
-# pin the poisoned input back
-oc patch runtime acme-go --type merge -p '{"spec":{"inputs":[{"name":"lib_messaging","ref":"registry.acme.example/lib-messaging@sha256:def..."}]}}'
+# pin the poisoned input back (runtime or extension - wherever it lives)
+oc patch extension aws --type merge -p '{"spec":{"image":"vendor.example/kalfda-java-aws-ext@sha256:def..."}}'
+oc patch runtime vendor-java --type merge -p '{"spec":{"inputs":[{"name":"base","ref":"registry.access.redhat.com/ubi9/openjdk-21@sha256:abc..."}]}}'
 ```
 
   Every function whose latest successful build used exactly that digest
@@ -717,18 +795,21 @@ oc patch runtime acme-go --type merge -p '{"spec":{"inputs":[{"name":"lib_messag
   the reconcile rule is declarative, so reverting is just setting the
   desired state back.
 * **Input history is recorded.** The resolver keeps the last N resolved
-  input sets in the Runtime CR status, so "the last good digest" is a
-  lookup, not archaeology (the FunctionBuild provenance is the fallback).
-* **Rebuild pause.** A `spec.rebuildPolicy: paused` on the Runtime halts
-  the fan-out while triaging - otherwise an un-pinned, still-bad input
+  input sets in the Runtime / Extension CR status, so "the last good
+digest" is a lookup, not archaeology (the FunctionBuild provenance is the
+fallback).
+* **Rebuild pause.** A `spec.rebuildPolicy: paused` on the Runtime (or
+  Extension) halts the
+  fan-out while triaging - otherwise an un-pinned, still-bad input
   keeps re-poisoning the fleet on every resolve.
 * **Per-function escape hatch (bridging only).** A FunctionBuild can pin
   input overrides (see its spec) for a function that cannot tolerate the
   new inputs yet. The Function honestly stays `BuildOutdated` - this
   fights the platform's grain and is a bridge, not a policy.
-* **Proactive guidance for runtime owners: ship versions as new Runtime
-  CRs (or new tags), never mutate a shared runtime's inputs in place.**
-  `acme-go:2.1` stays frozen; a patched runtime is a new version, and
+* **Proactive guidance for runtime and extension owners: ship versions
+  as new Runtime/Extension CRs (or new tags), never mutate a shared
+  runtime's or extension's inputs in place.**
+  `vendor-go:2.1` stays frozen; a patched runtime is a new version, and
   functions migrate via kalf.yaml at their own pace - the digest rule
   already isolates them, and rollback becomes a GitOps-level revert of
   the Runtime CR change. Pinning is the reactive path; this is the
@@ -817,7 +898,8 @@ metadata:
   namespace: foobar
 spec:
   seed:
-    runtime: acme-go
+    runtime: vendor-go
+    extensions: [aws]            # ordered; part of the seeded kalf.yaml
     interface: typed            # default; see handler interfaces above
     eventtypes:
       - com.amazonaws.s3.ObjectCreated
@@ -833,7 +915,7 @@ it: `kalf create` + push + apply a Function works exactly as before.
 
 (`kalf create --remote` is thin sugar over this CR and nothing more: it
 renders and `oc apply`s a FunctionRequest with the given
-`--runtime`/`--interface`/`--eventtype` flags, then reports the clone URL
+`--runtime`/`--extension`/`--interface`/`--eventtype` flags, then reports the clone URL
 from the request's status. It does not build, push or clone anything
 itself - everything happens server-side, exactly as for the console
 plugin. Both flows produce byte-identical CRs, so the CLI and the
