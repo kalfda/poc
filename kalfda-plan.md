@@ -872,7 +872,13 @@ then builds it with one `--build-arg` per named image input. Per run:
   Tekton result.
 * The operator watches the PipelineRun and copies the results into the
   FunctionBuild CR status. Users get logs and status for free via
-  `oc get pipelinerun -l kalfda.org/function=...`.
+  `oc get pipelinerun -l kalfda.org/function=...`. On completion
+  (success or failure) the operator also emits a Kubernetes **Event** on
+  the FunctionBuild (`BuildSucceeded` / `BuildFailed`, carrying the
+  function, source revision and image digest): humans get `oc describe`
+  timelines for free, and gate pipelines get cheap trigger plumbing - a
+  Tekton EventListener can watch Events instead of maintaining a
+  FunctionBuild watch (see "Integration/e2e testing: gate pipelines").
 * Dependency caches (go module cache, maven `~/.m2`, ...) are shared via
   Tekton workspaces backed by PVCs, so repeated builds are fast.
 * Build concurrency is bounded by Tekton's concurrency limits; mass
@@ -1426,6 +1432,52 @@ certify them. If gates are a real security boundary, restrict the
 `kalfda.org/gate-*` label namespace to designated service accounts (e.g.
 via an admission policy); a CRD-structured certification field with
 server-side-apply provenance is a possible later hardening, not MVP.
+
+**Integration/e2e testing: gate pipelines.** The gate machinery is
+deliberately owned by pipelines, not the platform - and it needs no
+platform extension to use. An integration/e2e pipeline is just another
+Kubernetes client of the FunctionBuild API (a Tekton pipeline triggered
+by a build landing, or any CI system with cluster credentials):
+
+1. *Discover* - watch FunctionBuilds for the function
+   (`-l kalfda.org/function=...`) in `Succeeded` state, not yet carrying
+   the pipeline's gate label. Unit tests already ran in-build (see
+   "Testing"), so the pipeline's business is everything above them.
+   Operator fan-out rebuilds (runtime input changes) arrive through the
+   same door - a poisoned input that passes unit tests but breaks
+   integration behavior is still caught before any selector rolls.
+2. *Test* - the build's status records the immutable image digest; the
+   natural e2e shape needs no platform "test mode": create a throwaway
+   `FunctionDeployment` in a sandbox namespace with `buildRef` pinned to
+   the build under test, plus whatever Triggers drive it, run the suite
+   against it, delete both. (A test deployment of the candidate digest
+   *is* the test environment - the same promotion mechanism, exercised
+   one namespace early.)
+3. *Certify* - on success, label the build
+   (`oc label functionbuild/foo-8f2ab kalfda.org/gate-e2e=passed`).
+   Labels are metadata, not spec: labeling does not violate FunctionBuild
+   immutability, and it is a patch, so pipelines certifying different
+   gates concurrently do not conflict. On failure, remove the label - if
+   that build is currently deployed, the existing `GateRevoked` semantics
+   apply (visible, never a rollback).
+4. The selector does the rest - the next reconcile rolls to the newest
+   `Succeeded` build carrying all `requiresLabels`; a label arriving
+   after a missed roll needs no special "catch-up" path, the next
+   reconcile picks it up.
+
+Known frictions, stated honestly: a pipeline may test a build that newer
+pushes supersede (wasted work, not a correctness problem - the pipeline
+can re-check for a newer build before labeling); and the freeze
+annotation (`kalfda.org/freeze=true`) holds the *roll* but not the
+labeling, so a frozen deployment accumulates certified builds that roll
+when unfrozen - which is usually what triage wants. If gates are a real
+security boundary, the label-write RBAC restriction above is the
+enforcement point; the platform adds nothing to this flow on purpose -
+the operator's build-completion Events (see the Tekton section) are the
+one convenience it provides (cheaper triggering than maintaining a
+FunctionBuild watch); anything a pipeline needs beyond that (a
+certification CRD with provenance) is a later hardening, not a missing
+primitive.
 
 **The roll log.** Every transition of "what is running" - selector roll,
 explicit `buildRef` promotion, phase-1 implicit roll, rollback - is
