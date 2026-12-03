@@ -58,22 +58,41 @@ A developer wants to implement a function (running on an in-house openshift clus
 First let's check what function runtimes are available on the cluster
 ```
 $ oc get runtimes.kalfda.org
-RUNTIME         LANGUAGE
-vendor-go:2.0   go
-vendor-go:2.1   go
-vendor-java:2.0 java
+NAME            LANGUAGE   STREAM   DEFAULT
+vendor-go-2-0   go         2.0
+vendor-go-2-1   go         2.1      true
+vendor-java-2-0 java      2.0      true
 ...
 
 $ oc get extensions.kalfda.org
-NAME      RUNTIMES              EVENTTYPES
-aws       vendor-go,vendor-java com.amazonaws.s3.*
-acme      vendor-go,vendor-java com.acme.*
+NAME       RUNTIMES               EVENTTYPES
+aws-1-0    vendor-go,vendor-java com.amazonaws.s3.*
+acme-1-2   vendor-go,vendor-java com.acme.*
 ...
 ```
 
-Shows versions of the vendor-provided runtimes, and Extensions - the
-vendor's `aws` extension and the company's own `acme` extension (both
-cluster-scoped CRDs on the cluster).
+Shows the streams of the vendor-provided runtimes, and Extensions -
+the vendor's `aws` extension and the company's own `acme` extension
+(both cluster-scoped CRDs on the cluster).
+
+(CR *names* cannot carry the `name:stream` reference syntax - Kubernetes
+resource names are DNS subnames, no colons allowed - so **there is one
+CR per stream**, named deterministically from the reference with `:`
+and `.` mapped to `-`: `vendor-go:2.1` -> the `vendor-go-2-1` CR. The
+user-facing `name:stream` syntax is a *reference* syntax, resolved by
+the operator and `kalf` to the CR - it is never a CR name. A
+`kalfda.org/runtime-name: vendor-go` label groups the streams of one
+family for listing and for extension compatibility matching. The
+reason for one CR per stream rather than one CR with a `streams[]` map:
+everything operational the CR carries - `status.resolvedImages`, input
+history, digest pins, `rebuildPolicy: paused` - is per-stream state
+(rolling back the poisoned `:2.1` base image must not touch `:2.0`),
+and the importer maps image tags to CRs 1:1 (`...go-runtime:2.1` ->
+`vendor-go-2-1`). Extensions follow the same scheme: `aws:1.0` -> the
+`aws-1-0` CR. The same mangling rule means a runtime family whose name
+ends like a stream (`vendor-go-2` with stream `1`) collides with
+`vendor-go:2-1` - family names simply must not end in `-{digit}`
+suffixes; the importer rejects the ambiguity.)
 
 (Runtime and extension references are `name:stream` - e.g.
 `vendor-go:2.1` - where the stream is a floating channel that tracks
@@ -81,8 +100,9 @@ patch releases, *not* a pinned version, so "no explicit versions in
 function repos" still holds: a function on `vendor-go:2.1` picks up
 2.1.x patches automatically, and migrating to `:2.2` is an explicit
 kalf.yaml edit at the function owner's pace. A bare name resolves to
-the stream the CR marks as its default. kalf.yaml references runtimes
-and extensions with exactly this syntax.)
+the stream whose CR is marked `default: true` - exactly one stream per
+family must be. kalf.yaml references runtimes and extensions with
+exactly this syntax; the reference resolves to a CR as described above.)
 
 ```
 $ oc get eventtypes.kalfda.org
@@ -541,8 +561,15 @@ Compatibility is declared on the Extension CR and validated at build
 time (a `ConfigurationInvalid` condition with a clear message -
 "extension `aws` does not
 support runtime `vendor-go`" - rather than a silent mis-materialization):
-an Extension lists the runtimes (or runtime families, via the fragment
-schema version) it is compatible with, and the eventtypes it offers. The
+an Extension lists the runtimes it is compatible with, and the eventtypes
+it offers. The `runtimes` entries use the standard reference syntax: a
+bare family name (`vendor-go`) matches every stream of the family,
+`vendor-go:2.1` matches that stream's CR only - so an extension can be
+`vendor-go:2.1`-only when a stream genuinely diverges, without a new
+mechanism. Anything finer-grained than stream granularity is not the
+compatibility list's business but the fragment schema's (skew check,
+as below) - the lists answer "can these be composed at all", the schema
+version answers "do the fragments actually merge". The
 effective eventtype support of a function is thus runtime + kalf.yaml's
 extensions; an eventtype whose template is found in neither is a hard
 error that names the extension that would provide it.
@@ -607,6 +634,96 @@ importer). A small importer controller watches the configured
 registries/repositories, reads the labels, and creates/updates the
 Runtime and Extension CRs. Publishing a runtime therefore reduces to
 "push an image"; the CR follows automatically.
+
+What the resulting CRs look like, concretely - one Runtime CR per
+stream and one Extension CR per stream (see the naming rule in the
+scenario above), everything label-imported in `spec`, everything
+operational in `status`:
+
+```
+apiVersion: kalfda.org/v1alpha1
+kind: Runtime
+metadata:
+  name: vendor-go-2-1            # the reference `vendor-go:2.1`
+  labels:
+    kalfda.org/runtime-name: vendor-go   # groups the family's streams
+spec:
+  stream: "2.1"
+  default: true                  # exactly one stream per family; the
+                                 # bare reference `vendor-go` resolves
+                                 # to this CR
+  language: go
+  inputs:                        # named, never positional; tag refs
+                                 # float - the resolver pins them
+    - name: toolkit
+      ref: vendor.example/kalfda-go-runtime:2.1
+    - name: base
+      ref: registry.access.redhat.com/ubi9/ubi-minimal:9.4
+  build:
+    containerfile: /opt/kalfda/Containerfile   # a well-known path in
+                                 # the toolkit image - the Containerfile
+                                 # is content, not a label fact; the
+                                 # label names the path, the image
+                                 # carries the file
+  eventTypes: []                 # typed payload contracts it can parse
+                                 # out of the box; kalf.yaml's extensions
+                                 # add more (validated at build time)
+  interfaces: [typed, cloudevents, http]
+  modes:                         # native = passes the mode conformance
+    - name: http                 # suite, with the suite version recorded;
+                                 # a mode absent here (sqs, kafka) means
+                                 # the adapter fallback
+      native: suite/v1.2
+  kalfYamlSchemaVersions: [kalfda.org/function/v1alpha1]
+  fragmentSchemaVersion: kalfda.org/dependencies/v1alpha1
+  requiredConfig: []             # imported from the toolkit image's
+                                 # /opt/kalfda/required-config.yaml
+status:
+  resolvedImages:
+    - name: toolkit
+      ref: vendor.example/kalfda-go-runtime@sha256:111...
+    - name: base
+      ref: registry.access.redhat.com/ubi9/ubi-minimal@sha256:abc...
+  inputHistory:                  # last N resolved input sets
+    - resolvedAt: "2025-01-10T08:00:00Z"
+      images:
+        toolkit: sha256:0ff...
+        base: sha256:9ab...
+  # rebuildPolicy: paused        # the triage brake - spec field, admin-owned
+```
+
+```
+apiVersion: kalfda.org/v1alpha1
+kind: Extension
+metadata:
+  name: aws-1-0                  # the reference `aws:1.0`
+  labels:
+    kalfda.org/extension-name: aws
+spec:
+  stream: "1.0"
+  default: true
+  image: vendor.example/kalfda-ext-aws:1.0   # data image; content
+                                 # under /opt/kalfda (fragment.yaml,
+                                 # eventtype templates); resolves to a
+                                 # digest like any input
+  runtimes:                      # reference syntax: a bare family name
+    - vendor-go                  # matches every stream of the family;
+    - vendor-java                # `vendor-go:2.1` would match one CR
+  eventtypes:                    # what this extension offers
+    - com.amazonaws.s3.ObjectCreated
+    - com.amazonaws.s3.ObjectDeleted
+  fragmentSchemaVersion: kalfda.org/dependencies/v1alpha1
+  requiredConfig:                # imported from the fragment
+    - name: AWS_REGION
+      description: AWS region the SDK clients use
+status:
+  resolvedImage: vendor.example/kalfda-ext-aws@sha256:def...
+```
+
+(The `spec` fields above are all label-imported projections - an admin
+editing them fights the importer (see below); the fields that matter
+operationally are `status` plus the two admin-owned spec exceptions,
+`rebuildPolicy` and digest-pinned input refs.)
 
 What the CR adds on top of the labels - the reason it stays the
 cluster-side anchor rather than becoming a mere cache - is exactly the
@@ -1043,9 +1160,10 @@ scariest operation in the system, so the recovery paths are explicit:
 oc get functionbuilds -l kalfda.org/function=foo_processor \
    -o jsonpath='{range .items[*]}{.status.inputs}{"\n"}{end}'
 
-# pin the poisoned input back (runtime or extension - wherever it lives)
-oc patch extension aws --type merge -p '{"spec":{"image":"vendor.example/kalfda-java-aws-ext@sha256:def..."}}'
-oc patch runtime vendor-java --type merge -p '{"spec":{"inputs":[{"name":"base","ref":"registry.access.redhat.com/ubi9/openjdk-21@sha256:abc..."}]}}'
+# pin the poisoned input back (runtime or extension - wherever it lives;
+# note the CR names: one CR per stream, see the naming rule above)
+oc patch extension aws-1-0 --type merge -p '{"spec":{"image":"vendor.example/kalfda-java-aws-ext@sha256:def..."}}'
+oc patch runtime vendor-java-2-0 --type merge -p '{"spec":{"inputs":[{"name":"base","ref":"registry.access.redhat.com/ubi9/openjdk-21@sha256:abc..."}]}}'
 ```
 
   Every function whose latest successful build used exactly that digest
