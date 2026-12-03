@@ -7,6 +7,10 @@
 #                    Idempotent; never touches user files.
 #   /bin/build     - expects a fully materialized source tree in $1 (default /src),
 #                    produces $1/bin/function
+#   /bin/test     - expects a fully materialized source tree in $1 (default /src),
+#                    runs the user's unit tests (go test); exits non-zero on
+#                    failure. /bin/build stays pure - tests are a separate
+#                    target (the "test" stage), see kalfda-plan.md "Testing"
 FROM registry.access.redhat.com/hi/go:latest
 
 # OCI labels: the authoritative, machine-readable self-description of this
@@ -21,4 +25,5 @@ COPY runtime-main/ /build/runtime-main/
 WORKDIR /build/runtime-main
 RUN go build -o /bin/materialize . && cp /bin/materialize /bin/create
 COPY build.sh /bin/build
+COPY test.sh /bin/test
 COPY files/ /opt/kalfda/runtime/

@@ -79,8 +79,8 @@ and Containerfiles — no operator, no CRDs, no cluster.
    The toolkit image's entry points (the runtime contract):
    - `/bin/create` — writes ONLY the git-committable user-owned files
      (`kalf.yaml` — recording the runtime *and the ordered extension
-     list*, since extensions are the function's choice — + handler
-     stub). This is exactly what the operator would push to a newly
+     list*, since extensions are the function's choice — + handler stub
+     + test stub). This is exactly what the operator would push to a newly
      provisioned function repository — deliberately *without* any
      materialization.
    - `/bin/materialize` — regenerates all boilerplate: `main.go`, `go.mod`
@@ -90,14 +90,24 @@ and Containerfiles — no operator, no CRDs, no cluster.
      under `.kalfda/managed/<order>-<name>/` into the generated `go.mod`
      / `pom.xml`.
    - `/bin/build` — compiles the materialized tree (`bin/function` /
-     `target/quarkus-app`).
+     `target/quarkus-app`). Pure: artifact out, tests skipped.
+   - `/bin/test` — runs the user's unit tests on the materialized tree
+     (`go test` / `mvn test`). Tests are a separate *target*, not a step
+     inside `/bin/build`: the runtime's build Containerfile exposes a
+     `test` stage (`FROM src AS test`), exactly the `src`-target pattern.
+     The test framework is part of the runtime's managed dependency set
+     (plain `go test`; JUnit 5 merged into the generated `pom.xml` like
+     any other managed dependency) — users never choose one. The test
+     *stub* is written once by `/bin/create`, next to the handler stub,
+     under the same ownership rule.
 
    (No `/bin/meta`: the toolkit's self-description lives in the image's
    OCI labels — read via `podman inspect`, never by executing the image.)
 
 3. **A function repo contains only user code**
    (`functions/hello-processor/`, `functions/acme-processor/`):
-   `handler.go` + `kalf.yaml` (+, for Java, the Funqy class). No `go.mod`,
+   `handler.go` + `handler_test.go` + `kalf.yaml` (+, for Java, the Funqy
+   class and its test). No `go.mod`,
    no `main()`, no server code, no pinned versions — and no copy of
    managed libraries. kalf.yaml names the runtime and the extensions —
    never any image or version.
@@ -107,9 +117,16 @@ and Containerfiles — no operator, no CRDs, no cluster.
      Containerfile (context = the function checkout, one `--build-arg`
      per image input) + export of `/src` back into the checkout. The IDE
      gets the complete tree, including extension-managed library sources.
+   - `kalf test` = `podman build --target test` of the same composed
+     Containerfile — the src stage (materialization) is layer-cached, so
+     iterating on tests re-runs only what changed; local and cluster
+     test logic are byte-identical by construction.
    - `kalf build` = full build of the same composed Containerfile (final
-     target).
-   - `kalf create` = `/bin/create` (user files only — what the operator
+     target) — but running the `test` target first, like every managed
+     build would on the cluster (the PipelineRun builds tests before
+     push; a failing test fails the build).
+   - `kalf create` = `/bin/create` (user files only — kalf.yaml, handler
+     stub + test stub — what the operator
      would seed a newly provisioned git repo with on FunctionRequest
      creation; no materialization, nothing generated is ever committed).
      **Create safety**: `/bin/create` is someone else's code, so it never
@@ -131,9 +148,11 @@ cd materialization-poc
 
 ./kalf create --runtime vendor-go --extension acme \
               --eventtype com.acme.OrderShipped my-function
-                                          # only kalf.yaml + handler.go (git-ready)
+                                          # only kalf.yaml + handler.go +
+                                          # handler_test.go (git-ready)
 ./kalf materialize functions/acme-processor   # materialize into local checkout
-./kalf build functions/acme-processor     # build the function image
+./kalf test functions/acme-processor         # run the unit tests
+./kalf build functions/acme-processor     # test + build the function image
 ./kalf run functions/acme-processor       # run it on :8080
 
 curl -H 'Ce-Type: com.acme.OrderShipped' -H 'Ce-Source: test' -d 'hello' localhost:8080/
@@ -141,7 +160,8 @@ curl -H 'Ce-Type: com.acme.OrderShipped' -H 'Ce-Source: test' -d 'hello' localho
 #          ^^^^^ from the acme managed-library extension
 
 # Quarkus/Funqy function composing the aws fragment extension:
-./kalf materialize functions/s3-processor     # -> pom.xml (funqy + aws BOM/deps)
+./kalf materialize functions/s3-processor     # -> pom.xml (funqy + junit + aws BOM/deps)
+./kalf test functions/s3-processor       # mvn test (downloads deps)
 ./kalf build functions/s3-processor       # maven build (downloads deps)
 ./kalf run functions/s3-processor
 

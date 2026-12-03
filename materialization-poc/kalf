@@ -34,7 +34,12 @@ Usage:
                                          (default: current dir name)
   kalf materialize [dir]                 Materialize into the local checkout
                                          (for local dev / IDEs)
-  kalf build [dir]                       Build the function image
+  kalf test [dir]                       Run the function's unit tests on the
+                                         materialized tree (the composed
+                                         Containerfile's "test" stage)
+  kalf build [dir]                       Build the function image (runs the
+                                         tests first, like every managed
+                                         build)
   kalf run [dir]                         Run the built function image locally
 EOF
     exit 1
@@ -304,15 +309,44 @@ cmd_materialize() {
     echo "Materialized tree in $dir (see .kalfda/ and the generated project files)"
 }
 
+cmd_test() {
+    local dir; dir="$(func_dir "${1:-.}")"
+    compose_containerfile "$dir"
+
+    # Tests are a separate target of the SAME composed Containerfile -
+    # not a step inside /bin/build (see kalfda-plan.md, "Testing"). The
+    # src stage (materialization) is layer-cached, so iterating on tests
+    # re-runs only what changed; local and cluster test logic are
+    # byte-identical by construction.
+    podman build --target test \
+        -f "$COMPOSED_CF" \
+        "${COMPOSED_ARGS[@]}" \
+        -t "kalfda-test-$(func_name "$dir")" \
+        "$dir"
+    podman rmi "kalfda-test-$(func_name "$dir")" >/dev/null
+}
+
 cmd_build() {
     local dir; dir="$(func_dir "${1:-.}")"
     compose_containerfile "$dir"
+
+    local image; image="$(func_name "$dir")"
+
+    # Every managed build runs the tests before producing the artifact
+    # (on the cluster: the PipelineRun builds the test target before
+    # push). The test target's layers are cached, so this adds nothing
+    # to a build that follows a green `kalf test`.
+    podman build --target test \
+        -f "$COMPOSED_CF" \
+        "${COMPOSED_ARGS[@]}" \
+        -t "kalfda-test-$image" \
+        "$dir"
+    podman rmi "kalfda-test-$image" >/dev/null
 
     # Full build: the composed Containerfile's default (final) target. All
     # image inputs are passed as ARGs, resolved from the runtime.yaml /
     # extension.yaml files (on the cluster: the Runtime/Extension CRs,
     # pinned to digests).
-    local image; image="$(func_name "$dir")"
     podman build \
         -f "$COMPOSED_CF" \
         "${COMPOSED_ARGS[@]}" \
@@ -331,6 +365,7 @@ case "${1:-}" in
     build-extension) shift; cmd_build_extension "$@" ;;
     create)         shift; cmd_create "$@" ;;
     materialize)    shift; cmd_materialize "$@" ;;
+    test)           shift; cmd_test "$@" ;;
     build)          shift; cmd_build "$@" ;;
     run)            shift; cmd_run "$@" ;;
     *) usage ;;

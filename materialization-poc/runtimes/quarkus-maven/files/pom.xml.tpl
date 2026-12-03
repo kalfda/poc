@@ -37,6 +37,14 @@
 
   <build>
     <plugins>
+      <!-- surefire is runtime-owned build machinery (like the quarkus
+           plugin): pinned here in the toolkit image's template, never in
+           a function repo. JUnit 5 needs surefire 3.x. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.2.5</version>
+      </plugin>
       <plugin>
         <groupId>io.quarkus.platform</groupId>
         <artifactId>quarkus-maven-plugin</artifactId>

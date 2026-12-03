@@ -21,6 +21,14 @@ containerfile: |
   # preamble's src stage; "base" is declared globally by the composed file)
   ARG base
 
+  # Tests are a separate target, not a step inside /bin/build: the
+  # composed Containerfile exposes a targetable "test" stage ending at
+  # the fully-materialized tree - `kalf test` builds it, and every
+  # managed build builds it before the artifact (see kalfda-plan.md,
+  # "Testing"). Layer-cached after the first run.
+  FROM src AS test
+  RUN /bin/test /src
+
   FROM src AS build
   RUN /bin/build /src
 

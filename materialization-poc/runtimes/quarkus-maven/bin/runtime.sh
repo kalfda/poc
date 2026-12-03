@@ -38,12 +38,17 @@ do_create() {
     method="on${base^}"                          # com.acme.OrderShipped -> onOrderShipped
 
     local f
-    for f in kalf.yaml src/main/java/function/Function.java; do
+    for f in kalf.yaml src/main/java/function/Function.java \
+             src/test/java/function/FunctionTest.java; do
         [ -e "$dir/$f" ] && die "refusing to overwrite existing $dir/$f"
     done
-    mkdir -p "$dir/src/main/java/function"
+    mkdir -p "$dir/src/main/java/function" "$dir/src/test/java/function"
     render_file "$RUNTIME_DIR/Function.java.tpl" \
         "EVENTTYPE=$eventtype" "METHOD=$method" > "$dir/src/main/java/function/Function.java"
+    # the test stub is written once, next to the handler stub - same
+    # ownership rule (see kalfda-plan.md, "Testing")
+    render_file "$RUNTIME_DIR/FunctionTest.java.tpl" \
+        "EVENTTYPE=$eventtype" "METHOD=$method" > "$dir/src/test/java/function/FunctionTest.java"
     {
         echo "runtime: $runtime"
         echo "eventtype: $eventtype"
@@ -80,9 +85,12 @@ merge_fragments() {
     boms="$(mktemp)"; deps="$(mktemp)"
 
     # the runtime's own contribution is just another fragment entry:
-    # funqy (HTTP binding), with its version managed by the quarkus
-    # platform BOM
+    # funqy (HTTP binding, version managed by the quarkus platform BOM)
+    # and the managed test framework (JUnit 5, also BOM-managed - the
+    # test framework is part of the runtime's managed dependency set,
+    # see kalfda-plan.md "Testing")
     echo "io.quarkus:quarkus-funqy-http" >> "$deps"
+    echo "org.junit.jupiter:junit-jupiter" >> "$deps"
 
     local frag
     for frag in "$src"/.kalfda/managed/*/fragment.yaml; do
@@ -159,9 +167,19 @@ EOF
     echo "Materialized $src (quarkus=$quarkus_version eventtype=$eventtype)"
 }
 
+do_test() {
+    local src="${1:-/src}"
+    cd "$src"
+    mvn -B test
+    echo "Tests passed in $src"
+}
+
 do_build() {
     local src="${1:-/src}"
     cd "$src"
+    # -DskipTests on purpose: /bin/build stays pure (materialized tree in,
+    # artifact out) - tests are a separate target (/bin/test, the "test"
+    # stage), see kalfda-plan.md "Testing"
     mvn -B package -DskipTests
     [ -d "$src/target/quarkus-app" ] || die "no target/quarkus-app output"
     echo "Built $src/target/quarkus-app/quarkus-run.jar"
@@ -175,5 +193,6 @@ case "$MODE" in
              do_create "$@" ;;
     materialize) do_materialize "${1:-/src}" ;;
     build)    do_build "${1:-/src}" ;;
+    test)     do_test "${1:-/src}" ;;
     *) die "unknown mode $MODE" ;;
 esac

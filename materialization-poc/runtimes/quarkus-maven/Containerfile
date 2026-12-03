@@ -11,7 +11,9 @@
 #                   <src>/.kalfda/managed/*/fragment.yaml. The fragment
 #                   merge logic lives HERE (in the base runtime), not in
 #                   the extensions - extensions are data, runtimes are code.
-#   /bin/build    - mvn package the materialized tree
+#   /bin/build    - mvn package the materialized tree (pure: -DskipTests)
+#   /bin/test     - mvn test the materialized tree (the "test" stage; see
+#                   kalfda-plan.md "Testing")
 #
 # bin/runtime.sh dispatches on argv[0]; it is copied to each entry point
 # name (exec bit preserved by COPY).
@@ -34,4 +36,5 @@ COPY bin/runtime.sh /usr/local/bin/kalfda-runtime.sh
 COPY bin/runtime.sh /bin/create
 COPY bin/runtime.sh /bin/materialize
 COPY bin/runtime.sh /bin/build
+COPY bin/runtime.sh /bin/test
 COPY files/ /opt/kalfda/runtime/

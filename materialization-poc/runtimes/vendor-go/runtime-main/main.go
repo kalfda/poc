@@ -1,13 +1,15 @@
-// The runtime's binaries. One source builds three entry points:
+// The runtime's binaries. One source builds the entry points:
 //
-//   /bin/materialize - materialize mode: generate boilerplate into an
-//                   existing function source tree (kalf.yaml must exist)
-//   /bin/create   - create mode: initialize a new function directory
-//                   (kalf.yaml + handler.go) - user-owned files ONLY. The
-//                   tree itself is always materialized via the composed
-//                   Containerfile's "src" target (see kalf materialize),
-//                   so functions composing extensions behave identically
-//                   everywhere.
+//	/bin/materialize - materialize mode: generate boilerplate into an
+//	                existing function source tree (kalf.yaml must exist)
+//	/bin/create   - create mode: initialize a new function directory
+//	                (kalf.yaml + handler.go + handler_test.go) - user-owned
+//	                files ONLY. The tree itself is always materialized via
+//	                the composed Containerfile's "src" target (see kalf
+//	                materialize), so functions composing extensions behave
+//	                identically everywhere.
+//
+// (/bin/test is a plain script, test.sh - it only needs `go test`.)
 //
 // All are compiled from this source; the mode is selected via argv[0]
 // (or an explicit "create" first argument).
@@ -204,9 +206,20 @@ func doCreate(dir, eventtype string, extensions []string) error {
 	}
 	handler := render(string(handlerTpl), map[string]string{"KALFDA_EVENTTYPE": eventtype, "KALFDA_RUNTIME": meta})
 
+	// The test stub is written once, next to the handler stub - same
+	// ownership rule (see kalfda-plan.md, "Testing"). The test framework
+	// is part of the runtime's managed toolchain; everything the test
+	// needs to compile is generated later, by materialization.
+	testTpl, err := os.ReadFile(filepath.Join(runtimeDir, "handler_test.go.tpl"))
+	if err != nil {
+		return err
+	}
+	handlerTest := render(string(testTpl), map[string]string{"KALFDA_EVENTTYPE": eventtype})
+
 	for name, content := range map[string]string{
-		"kalf.yaml":  kalfYaml,
-		"handler.go": handler,
+		"kalf.yaml":       kalfYaml,
+		"handler.go":      handler,
+		"handler_test.go": handlerTest,
 	} {
 		p := filepath.Join(dir, name)
 		if _, err := os.Stat(p); err == nil {
