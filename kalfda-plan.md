@@ -1357,6 +1357,18 @@ spec:
   #     - kalfda.org/gate-test-foo=passed
   #     - kalfda.org/gate-test-bar=passed
   minScale: 0
+  # runtime configuration (plain values + admin-managed credentials -
+  # see "Credentials and policy": never kalf.yaml, never the Function CR,
+  # never inline secrets)
+  config:
+    env:
+      - name: TARGET_BUCKET
+        value: orders-export
+    envFrom:
+      - configMapRef: { name: foo_processor-config }
+  credentials:
+    - name: s3
+      credentialRef: { name: foo_processor-aws }
   # resource overrides, ...
 ```
 
@@ -1559,7 +1571,9 @@ Mode configuration (queue URL, topic, consumer group, batch size, ...) is
 read from the environment at runtime: changing which queue a function
 consumes, or its delivery options, is a config update and a pod roll -
 *never* a rebuild. This is why the concrete source binding never lives in
-kalf.yaml or in the build.
+kalf.yaml or in the build. Function-owned configuration (target
+buckets, feature flags, data-access credentials) follows the same rule
+and lives on the FunctionDeployment - see "Credentials and policy".
 
 Observability
 -------------
@@ -1851,6 +1865,71 @@ spec:
 * Rotation never rebuilds: IRSA stores nothing; secret-based credentials
   are "update the Secret, roll the pod".
 
+**Function-owned configuration and data access.** A function processing
+an S3 event typically needs more than the queue: it must *read the
+bucket* (and call other internal systems). That is runtime
+configuration, and the established rules decide where it lives almost by
+themselves: never in kalf.yaml (nothing that differs between staging and
+prod, or rotates, may trigger a rebuild - the same rule as mode
+configuration), never in the Function CR (override-free), never inline
+in any spec (secrets in CRs are an etcd/audit-log/`oc get` anti-pattern).
+Its home is the **FunctionDeployment** (see its spec above):
+
+* `config.env` / `config.envFrom` (ConfigMap refs only) for plain
+  values - bucket names, feature flags, log levels. A config change is a
+  pod roll, never a rebuild, and staging/prod deployments of one
+  Function legitimately differ here - which is exactly why it cannot
+  live in the repo.
+* `credentials` for everything secret - through the Credential CR, not
+  raw Secret refs: one policy seam, one rotation story. The plain
+  `secret` kind (an opaque admin-managed Secret) covers arbitrary API
+  tokens and other non-external-system secrets, so there is exactly one
+  path for secrets, not two.
+
+**Why the Credential CR is reused for data access (not just Triggers).**
+The CR's essence is not "trigger source permission" but *admin-managed
+identity plus a permission envelope* - the Trigger is simply its first
+consumer. For IRSA the reuse reflects reality: the role-ARN annotation
+lands on the function's serviceaccount, and whether that role may read
+a bucket is IAM policy; the platform's `permittedSources` governs only
+*source binding*. So the same Credential can serve both a Trigger and a
+FunctionDeployment when the admin's role covers both - the common case:
+the `foo_processor` role grants SQS consume *and* S3 read; one grant,
+both uses checked. The permission model generalizes one notch:
+
+```
+spec:
+  kind: aws-irsa
+  roleArn: arn:aws:iam::123456789012:role/foo_processor
+  permittedSources: [...]    # Trigger-side (existing)
+  permittedFunctions: []     # default: any function in this namespace -
+                             # namespace-scoped trust, like Secrets; a
+                             # list restricts to named functions
+```
+
+Secret-kind credentials (`sasl-plain`, `mtls`, the plain `secret`
+kind, ...) are resolved by the operator into a mounted Secret at
+`/var/run/kalfda/credentials/<name>/`, with the path exported as
+`KALFDA_CREDENTIAL_<NAME>_PATH` - files, not env values (the standard
+secrets-as-volumes-not-env hygiene); rotation follows the existing rule
+(update the Secret, roll the pod).
+
+Two constraints worth stating rather than hiding:
+
+* the AWS IRSA annotation is single-valued: two `aws-irsa` credentials
+  on one function is a `CredentialInvalid` error on the deployment -
+  the fix is admin-side (compose the IAM policies into one role), not
+  platform-side;
+* a missing or non-permitted Credential surfaces `CredentialInvalid`
+  and blocks the *roll* to the new revision - never the running
+  workload (the same rule as failed builds).
+
+Local development: `kalf run` takes the same shape as flags
+(`--env KEY=VAL`, `--env-file .env.local`) - deliberately not read from
+the cluster, since a developer laptop has no business reading the
+cluster's credentials; committed `.env`-style files carry non-secret
+defaults at the owner's discretion.
+
 Phased rollout
 --------------
 
@@ -1877,7 +1956,9 @@ runtime/extension configuration" above),
 `SourceUnauthorized` (credential
 does not permit the source), `GateRevoked` (a gate label was removed
 from the currently-deployed build - see the buildSelector semantics
-above), plus Trigger-status conditions for delivery health. (Observed kalf.yaml config is reflected in Function status, not
+above), `CredentialInvalid` (a FunctionDeployment's referenced Credential
+is missing, not permitted for the function, or conflicts with another of
+the same kind - see "Credentials and policy"), plus Trigger-status conditions for delivery health. (Observed kalf.yaml config is reflected in Function status, not
 as a condition - there is nothing to drift against.) Keep this list
 curated - conditions are the platform's user-facing contract.
 
