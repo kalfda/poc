@@ -886,11 +886,41 @@ reflecting it into status. This is where CI/CD lands naturally:
 
 **Registry garbage collection** is managed through FunctionBuild
 lifecycle: the operator finalizes FunctionBuilds (deleting the registry
-tag) according to policy - keep last N succeeded, keep last M days,
-always retain builds referenced by a FunctionDeployment. Deletion never
-GC's a build that is currently deployed (reference check under the
-finalizer), so today's unbounded `:<git-sha>` tag accumulation becomes a
-managed, auditable resource. The mechanics deserve precision, because
+tag) according to policy. The retention rationale is worth stating,
+because it is narrower than in a traditional CI system: a FunctionBuild
+is essentially the pair *(source revision, resolved input digests)*
+plus the PipelineRun that turned it into an image - and that pair is a
+*recipe*: a new FunctionBuild pinned to the same source SHA and the same
+input digests recreates the artifact. The point of automatic builds is
+to track current code and current runtime inputs, so any build that is
+not current in that regard is a deletion candidate. The only value old
+images hold beyond their recipe is *fast rollback* when current builds
+are broken - so retention is exactly a rollback window, nothing more:
+
+* **Always retain** any build whose digest is referenced by a
+  FunctionDeployment (cluster-wide, scaled-to-zero deployments included)
+  - the existing rule, unchanged.
+* **Always retain** the last N successful builds per function (N small,
+  e.g. 5-10): "roll back to the previous working build" almost always
+  means the one just before the current, not the one from six weeks ago.
+* **Everything else** - successful but superseded by newer code or newer
+  runtime inputs - is reclaimable after a grace window (keep last M
+  days). Gate labels grant *no* special retention: a slow gating
+  pipeline that must certify a specific superseded build sets an
+  explicit expiring pin on it (`kalfda.org/keep-until: <timestamp>`) when
+  it starts, rather than the fleet paying for it.
+
+One caveat to state plainly: rebuild-as-rollback is conceptually
+available (same source + same input digests -> the artifact again), but
+only byte-reproducible builds yield the *same digest* (Go builds mostly
+are, with care; JVM/Maven builds generally are not). So rolling back to
+a retained build is instant and digest-stable; rolling back to an
+already-GC'd build means a rebuild with a *new* digest - the
+FunctionDeployment must be updated to the new digest, and digest
+diffing across environments will show a change. Enterprises wanting
+stronger guarantees turn the knobs (N, M), not the structure.
+
+The mechanics deserve precision, because
 tags and digests are different registry objects:
 
 * The finalizer deletes **tags and the FunctionBuild CR only - never
@@ -901,10 +931,11 @@ tags and digests are different registry objects:
   because digests referenced by live FunctionDeployments remain
   referenced.
 * The reference check scans **all FunctionDeployments cluster-wide by
-  the recorded image digest** (not buildRef name, not namespace-local)
-  and treats a scaled-to-zero deployment as deployed - a pruned image
-  under a zero-scale deployment is a delayed outage that surfaces as a
-cold-start pull failure.
+  the recorded image digest** (not buildRef name, not namespace-local) -
+  a digest-indexed lookup, not a per-cycle scan, since GC at fleet scale
+  runs often - and treats a scaled-to-zero deployment as deployed - a
+  pruned image under a zero-scale deployment is a delayed outage that
+  surfaces as a cold-start pull failure.
 * Digest references may outlive FunctionBuild CRs (a deployment whose
   build record aged out); `FunctionDeployment.status` digest records
   are the authoritative "is this image still needed" source.
@@ -949,8 +980,11 @@ metadata:
 spec:
   functionRef: foo_processor
   buildRef: foo_processor-8f2ab     # explicit promotion (by digest)
-  # or: buildSelector: { branch: main, latest: true }  # dev/test convenience
-                                    # (floating - semantics below)
+  # or: buildSelector:              # gated auto-roll (semantics below)
+  #   branch: main
+  #   requiresLabels:               # gate labels set by test pipelines
+  #     - kalfda.org/gate-test-foo=passed
+  #     - kalfda.org/gate-test-bar=passed
   minScale: 0
   # resource overrides, ...
 ```
@@ -967,38 +1001,86 @@ Function with different buildRefs plus a traffic split. It also separates
 "what runs" (FunctionDeployment: KEDA objects, the Trigger's wiring
 target, replica policy) from "what was built" (FunctionBuild).
 
-The two selector styles have deliberately different standing:
+The two promotion styles have deliberately different standing:
 
 * `buildRef` is the *promotion mechanism* - an immutable reference to one
   FunctionBuild (and thereby an image digest) - and the pattern every
   environment that matters should use. It is what makes the
-  cross-environment immutability story above real.
-* `buildSelector: { branch: main, latest: true }` is a *convenience
-  default for dev/test*: a floating reference that auto-rolls to the
-  latest **successful** build of the branch. It is the one floating
-  reference in the system - the build plane eliminates them everywhere
-  else - so its semantics are pinned down explicitly:
+  cross-environment immutability story above real, and it is what a
+  promotion pipeline (or a human, or a GitOps PR) writes: the platform's
+  only job is recording the transition (see the roll log below) and, if
+  needed, guarding who may write `buildRef` in a given namespace (plain
+  RBAC; the convention is that pipelines write it via server-side apply
+  under a dedicated field manager, optionally with a
+  `kalfda.org/promotion-reason` annotation for the audit trail).
+* `buildSelector` is *gated auto-roll* - a dev/test convenience where the
+  deployment auto-rolls to the latest build of the branch that satisfies
+  a set of **gate labels**. Independent test pipelines run against builds
+  and label them on success (`kalfda.org/gate-test-foo=passed`, ...);
+  the selector's `requiresLabels` lists the labels a build must carry to
+  be promotable. The gate is therefore explicit and composable, owned by
+  the pipelines rather than by the platform - but its semantics are
+  pinned down:
 
-  - it only ever selects the latest build in `Succeeded` state; a failed
-    or in-progress build never rolls;
+  - it only ever selects builds in `Succeeded` state carrying all
+    required labels; failed, in-progress or uncertified builds never
+    roll; ties are broken deterministically (creation timestamp, then
+    name);
+  - it only ever rolls *forward*: a gate label being removed from the
+    currently-deployed build (a re-run test that failed) never rolls the
+    workload back - it surfaces a `GateRevoked` condition on the
+    deployment so the uncertified running build is visible, and the next
+    certified build rolls when it lands;
   - the resolved FunctionBuild and its image digest are recorded in
-    `FunctionDeployment.status` (with a condition noting each
-    roll-forward), so "what is running" is always readable from the CR,
-    not reconstructed from history;
-  - it can be frozen (`kalfda.org/freeze=true` annotation, or
-    `latest: false`) without deleting the deployment - freezing is the
-    rollback path for selector-based deployments, and the thing to do
-    during incident triage so a newly-green build cannot move the
-    workload mid-investigation;
+    `FunctionDeployment.status`, and every roll is appended to the
+    **roll log** (below), so "what is running" is always readable from
+    the CR, not reconstructed from history;
+  - it can be frozen (`kalfda.org/freeze=true` annotation) without
+    deleting the deployment - freezing is the rollback path for
+    selector-based deployments, and the thing to do during incident
+    triage so a newly-certified build cannot move the workload
+    mid-investigation;
   - the roll-forward decision is made by comparing the *recorded* last
-    build in status against the current latest - never by re-resolving
-    "latest" twice within one reconcile.
+    build in status against the current best match - never by
+    re-resolving "latest matching" twice within one reconcile.
 
-Note the trap the status record closes: with `latest: true`, "staging
-was green on Tuesday" does not by itself mean prod will run what staging
-ran - the reference re-resolves as new builds land. Staging-to-prod
-promotion of the *same* artifact requires `buildRef`; the selector is
-for environments where "recent and green" is good enough.
+Gate labels are ordinary FunctionBuild labels, so the trust model is
+plain label-write RBAC: whoever may label builds in the namespace may
+certify them. If gates are a real security boundary, restrict the
+`kalfda.org/gate-*` label namespace to designated service accounts (e.g.
+via an admission policy); a CRD-structured certification field with
+server-side-apply provenance is a possible later hardening, not MVP.
+
+**The roll log.** Every transition of "what is running" - selector roll,
+explicit `buildRef` promotion, phase-1 implicit roll, rollback - is
+appended to a capped ring in `FunctionDeployment.status` (e.g. the last
+20 entries):
+
+```
+status:
+  rolls:
+    - at: "2025-01-14T10:03:11Z"
+      from: { digest: sha256:789..., build: foo_processor-8f2ab }
+      to:   { digest: sha256:abc..., build: foo_processor-91c3d }
+      via: buildSelector | buildRef | implicit | rollback
+      decidedBy: kalfda/promotion-controller
+      reason: "gates satisfied: test-foo, test-bar"
+```
+
+`via` and `decidedBy` are the incident-triage fields: they distinguish
+selector rolls from pipeline promotions from manual rollbacks. For
+external `buildRef` writes the operator observes the spec change but not
+the writer; `decidedBy` is filled from the server-side-apply field
+manager (or the `kalfda.org/promotion-reason` annotation convention).
+The ring is capped to keep status bounded - full history lives in the
+API server audit log and the FunctionBuild CRs; the ring only answers
+"what happened recently, and why".
+
+Note the trap the roll log and the gate design close: "staging was green
+on Tuesday" does not by itself mean prod will run what staging ran - a
+selector re-resolves as new builds land. Staging-to-prod promotion of
+the *same* artifact requires `buildRef`; the selector is for
+environments where "recent and certified" is good enough.
 
 Per-build overrides (e.g. a pinned runtime input for testing) belong to
 FunctionBuild; per-deployment overrides (resources, minScale) belong to
@@ -1007,7 +1089,8 @@ re-opens the two-sources problem.
 
 Phase 1: the operator creates FunctionBuilds and maintains one implicit
 FunctionDeployment per Function (latest successful build of the default
-branch); explicit FunctionDeployments and user/CI-created candidate
+branch - the degenerate gate-less selector, recorded in the roll log);
+explicit FunctionDeployments, gate labels and user/CI-created candidate
 builds come in phase 2, without schema changes.
 
 Serving and event delivery
@@ -1334,8 +1417,9 @@ Function status conditions (inventory)
 `BuildOutdated` (input digests stale), `BuildFailing` (rebuild against
 current runtime inputs is failing - see "Bad inputs" above),
 `SourceUnauthorized` (credential
-does not permit the source), plus Trigger-status conditions for delivery
-health. (Observed kalf.yaml config is reflected in Function status, not
+does not permit the source), `GateRevoked` (a gate label was removed
+from the currently-deployed build - see the buildSelector semantics
+above), plus Trigger-status conditions for delivery health. (Observed kalf.yaml config is reflected in Function status, not
 as a condition - there is nothing to drift against.) Keep this list
 curated - conditions are the platform's user-facing contract.
 
