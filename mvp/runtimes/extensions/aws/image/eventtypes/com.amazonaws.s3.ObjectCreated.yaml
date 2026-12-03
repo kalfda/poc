@@ -17,6 +17,7 @@ eventtype: com.amazonaws.s3.ObjectCreated
 
 # imports merged into the generated main.go (the adapter's context)
 imports:
+  - context
   - encoding/json
   - kalfda.example/aws
 

@@ -1,7 +1,39 @@
 # kalf-cli — the developer's entire interface to the platform
 
-A thin podman wrapper over the composed Containerfile, plus safety
-guards the runtime images cannot be trusted to provide.
+## Status: prototype implemented
+
+`kalf` (bash, promoted and hardened from the PoC script) +
+`test-e2e.sh`. Implemented:
+
+* `create` — sandboxed `/bin/create` (scratch dir, `--network none`,
+  read-only `/extensions` staging for typed stubs), copy-out-validate-
+  place, CLI-enforced no-overwrite
+* `materialize` — `podman build --target src` of the composed
+  Containerfile + **manifest-guarded export**: only manifest-owned
+  paths + staged extensions are copied back (never a whole-tree copy),
+  locally-modified generated files are refused (idempotency makes
+  "differs from fresh" == "user-edited"; `--force` regenerates),
+  stale manifest entries are pruned, and a snapshot of everything the
+  export may touch is kept (last 5) for recovery
+* `test` / `build` — the composed Containerfile's `test` target and
+  final target, tests-before-artifact
+* `run` — `podman run` with `--env`/`--env-file`/port flags
+  (configuration as flags, never read from the cluster)
+* `emit` — CloudEvents envelope POST (binary mode, Ce-* headers)
+* **Catalog**: runtime/extension facts from a local directory
+  (`KALF_CATALOG`, defaults to `../runtimes`) — the offline cache;
+  build-time extension/runtime compatibility validation included.
+  Cluster CR fetching via kubeconfig is the TODO (the seam is
+  `load_runtime`/`load_extension`)
+
+All e2e checks green: create (typed stub via staged aws extension),
+no-overwrite refusal, materialize + idempotency, clobber refusal +
+`--force` + snapshot recovery, user-file safety, test/build/run/emit
+(direct and typed dispatch), `--env` run.
+
+Not yet done (see plan below): `.env` skeleton from the merged
+required-config contract, cluster CR fetching, `kalf build` tagging
+conventions for the cluster registry.
 
 ## Scope
 

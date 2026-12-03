@@ -180,12 +180,19 @@ grep -q 'requires tooling that understands' "$WORK/skew.err" || fail "skew error
 sed -i 's/apiVersion: kalfda.org\/function\/v1beta1/apiVersion: kalfda.org\/function\/v1alpha1/' "$FUNC_DIR/kalf.yaml"
 
 # 5. eventtype-template skew: a newer template schema is a hard error
-sed -i 's/apiVersion: kalfda.org\/eventtype\/v1alpha1/apiVersion: kalfda.org\/eventtype\/v1beta1/' \
-    "$FUNC_DIR/.kalfda/managed/2-aws/eventtypes/com.amazonaws.s3.ObjectCreated.yaml"
+# (stage the extension into the local tree first - the layout a
+# `kalf materialize` export produces)
+mkdir -p "$FUNC_DIR/.kalfda/managed"
+cp -r "$STAGE/2-aws" "$FUNC_DIR/.kalfda/managed/2-aws"
+TPL="$FUNC_DIR/.kalfda/managed/2-aws/eventtypes/com.amazonaws.s3.ObjectCreated.yaml"
+sed -i 's/apiVersion: kalfda.org\/eventtype\/v1alpha1/apiVersion: kalfda.org\/eventtype\/v1beta1/' "$TPL"
 if M 2>"$WORK/tskew.err"; then fail "newer eventtype-template apiVersion was not rejected"; fi
 grep -q 'eventtype template apiVersion' "$WORK/tskew.err" || fail "template skew error message wrong"
-sed -i 's/apiVersion: kalfda.org\/eventtype\/v1beta1/apiVersion: kalfda.org\/eventtype\/v1alpha1/' \
-    "$FUNC_DIR/.kalfda/managed/2-aws/eventtypes/com.amazonaws.s3.ObjectCreated.yaml"
+sed -i 's/apiVersion: kalfda.org\/eventtype\/v1beta1/apiVersion: kalfda.org\/eventtype\/v1alpha1/' "$TPL"
+# with the template staged, the typed dispatch regenerates cleanly
+OUT="$(M)"
+grep -q 'Typed eventtype com.amazonaws.s3.ObjectCreated' <<< "$OUT" || fail "typed eventtype not picked up from staged template"
+grep -q '"kalfda.example/aws"' "$FUNC_DIR/main.go" || fail "template import not merged into main.go"
 
 echo
 echo "ALL GO-RUNTIME E2E CHECKS PASSED"

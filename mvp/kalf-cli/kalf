@@ -1,0 +1,451 @@
+#!/usr/bin/env bash
+# kalf - the kalfda function CLI (prototype).
+#
+# A thin podman wrapper over the composed Containerfile (platform
+# materialization preamble + the runtime's build Containerfile), plus the
+# safety guards the runtime images cannot be trusted to provide:
+#
+#   * `kalf create` runs the toolkit's /bin/create SANDBOXED (scratch
+#     dir, no network) against a caller-staged /extensions root, then
+#     copies out, validates, and places the produced user-owned files
+#     itself - the no-overwrite guarantee is tooling-enforced.
+#   * `kalf materialize` builds the composed Containerfile's "src"
+#     target and exports /src back over the checkout MANIFEST-GUARDED:
+#     only runtime-owned paths (per .kalfda/manifest) and the staged
+#     extension content are touched, locally-modified generated files
+#     are refused (needs --force), and everything is snapshotted first.
+#
+# Runtime/extension facts come from a local catalog (the offline cache):
+# a directory with <runtime>/runtime.yaml and
+# extensions/<name>/extension.yaml - the same format kalfda-import
+# renders CRs from. Cluster CR fetching is a TODO (the seam is
+# load_runtime/load_extension).
+#
+# Commands:
+#   kalf create [--runtime R] [--extension E]... [--eventtype T]...
+#               [--interface I] NAME
+#   kalf materialize [--force] [dir]
+#   kalf test [dir]
+#   kalf build [dir]
+#   kalf run [--env K=V]... [--env-file F] [dir]
+#   kalf emit --eventtype T [--file F] [--source S] [--id I] [--port P]
+set -euo pipefail
+
+LIB_DIR="$(cd "$(dirname "$(realpath "$0")")" && pwd)"
+
+# The catalog: where runtime/extension facts come from (offline cache).
+# Override with KALF_CATALOG or --catalog.
+CATALOG="${KALF_CATALOG:-$LIB_DIR/../runtimes}"
+
+usage() {
+    sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'
+    exit 1
+}
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+# --- catalog -------------------------------------------------------------
+
+# minimal kalf.yaml parsing: key: value (lists are comma-separated)
+kalf_yaml_get() {
+    local dir="$1" key="$2"
+    sed -n "s/^[[:space:]]*${key}:[[:space:]]*//p" "$dir/kalf.yaml" | head -1
+}
+
+# a kalf.yaml "extensions:" value -> one extension name per line, in order
+kalf_yaml_extensions() {
+    kalf_yaml_get "$1" extensions | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' || true
+}
+
+func_dir() {
+    local dir="${1:-.}"
+    dir="$(cd "$dir" && pwd)"
+    [ -f "$dir/kalf.yaml" ] || die "no kalf.yaml in $dir"
+    echo "$dir"
+}
+
+func_name() { basename "$(func_dir "$1")"; }
+
+# Load a runtime's declaration. Sets RUNTIME_IMAGES (name:ref lines) and
+# writes the runtime's build Containerfile to RUNTIME_BUILD_CF.
+load_runtime() {
+    local runtime="$1"
+    local conf="$CATALOG/$runtime/runtime.yaml"
+    [ -f "$conf" ] || die "unknown runtime '$runtime' (no $conf in catalog $CATALOG)"
+
+    RUNTIME_IMAGES="$(awk '/^images:/{f=1;next} f && /^[^ ]/{f=0} f && /^  /{sub(/^  /,""); print}' "$conf")"
+    RUNTIME_BUILD_CF="$(mktemp --suffix=-build.cf)"
+    awk -v out="$RUNTIME_BUILD_CF" '
+        /^containerfile:[[:space:]]*\|/ { incf=1; next }
+        incf && /^  / { print substr($0, 3) > out; next }
+        incf && /^[^ ]/ { incf=0 }
+    ' "$conf"
+}
+
+# toolkit image ref of a loaded runtime
+runtime_toolkit() {
+    sed -n 's/^  toolkit:[[:space:]]*//p' "$CATALOG/$1/runtime.yaml"
+}
+
+# Load an extension's declaration. Sets EXT_IMAGE and EXT_RUNTIMES.
+load_extension() {
+    local ext="$1"
+    local conf="$CATALOG/extensions/$ext/extension.yaml"
+    [ -f "$conf" ] || die "unknown extension '$ext' (no $conf in catalog $CATALOG)"
+    EXT_IMAGE="$(sed -n 's/^image:[[:space:]]*//p' "$conf")"
+    EXT_RUNTIMES="$(sed -n 's/^  - //p' "$conf")"
+}
+
+# Compose the full Containerfile for a function: the platform-rendered
+# materialization preamble (extension stages + the "src" stage) followed
+# by the runtime's build Containerfile. Sets COMPOSED_CF / COMPOSED_ARGS.
+compose_containerfile() {
+    local dir="$1"
+    local runtime extensions ext
+    runtime="$(kalf_yaml_get "$dir" runtime)"
+    load_runtime "$runtime"
+
+    COMPOSED_CF="$(mktemp --suffix=-containerfile)"
+    COMPOSED_ARGS=()
+
+    local -a exts=()
+    while IFS= read -r ext; do
+        [ -n "$ext" ] || continue
+        load_extension "$ext"
+        # build-time compatibility validation (reference syntax: a bare
+        # name matches the family, name:stream would match one stream)
+        if ! grep -qx "$runtime" <<< "$EXT_RUNTIMES"; then
+            die "extension '$ext' does not support runtime '$runtime'"
+        fi
+        exts+=("$ext")
+    done < <(kalf_yaml_extensions "$dir")
+
+    local toolkit
+    toolkit="$(runtime_toolkit "$runtime")"
+
+    {
+        local line name ref n i
+        # global ARG header: every image input, runtime's and extensions'
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            name="${line%%:*}"; ref="${line#*:}"; ref="${ref# }"
+            echo "ARG $name"
+            COMPOSED_ARGS+=(--build-arg "$name=$ref")
+        done <<< "$RUNTIME_IMAGES"
+        for i in "${!exts[@]}"; do
+            echo "ARG ext_${exts[$i]}"
+            COMPOSED_ARGS+=(--build-arg "ext_${exts[$i]}=$(extension_image "${exts[$i]}")")
+        done
+
+        # one stage per selected extension
+        for ext in "${exts[@]}"; do
+            echo
+            echo "FROM \$ext_${ext} AS ext_${ext}"
+        done
+
+        # the "src" stage: sources on top, extensions materialized in,
+        # then the runtime's materialize logic
+        echo
+        echo "# --- platform-rendered materialization preamble ---"
+        echo "FROM ${toolkit} AS src"
+        echo "COPY . /src/"
+        n=0
+        for ext in "${exts[@]}"; do
+            n=$((n + 1))
+            echo "COPY --from=ext_${ext} /opt/kalfda /src/.kalfda/managed/${n}-${ext}"
+        done
+        echo "RUN /bin/materialize /src"
+
+        echo
+        echo "# --- runtime-owned build Containerfile (from the catalog) ---"
+        cat "$RUNTIME_BUILD_CF"
+    } > "$COMPOSED_CF"
+}
+
+extension_image() {
+    load_extension "$1"
+    echo "$EXT_IMAGE"
+}
+
+# stage an extension image's /opt/kalfda into <stagedir>/<order>-<name>/ :
+# the create-time equivalent of the build preamble's .kalfda/managed/
+stage_extension() { # <image> <order-name> <stagedir>
+    local cid
+    cid="$(podman create "$1")"
+    mkdir -p "$3/$2"
+    podman cp "$cid:/opt/kalfda/." "$3/$2/" >/dev/null
+    podman rm "$cid" >/dev/null
+}
+
+# --- create ---------------------------------------------------------------
+
+cmd_create() {
+    local runtime="go" iface="typed" name=""
+    local -a extensions=() eventtypes=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --runtime)    runtime="$2"; shift 2 ;;
+            --extension)  extensions+=("$2"); shift 2 ;;
+            --eventtype)  eventtypes+=("$2"); shift 2 ;;
+            --interface)  iface="$2"; shift 2 ;;
+            --catalog)    CATALOG="$2"; shift 2 ;;
+            *) name="$1"; shift ;;
+        esac
+    done
+    [ -n "$name" ] || name="$(basename "$(pwd)")"
+    local target; target="$(pwd)/$name"
+    [ -e "$target" ] && die "$target already exists"
+
+    # fail fast on unknown runtime / incompatible extensions
+    load_runtime "$runtime"
+    local ext
+    for ext in "${extensions[@]}"; do
+        load_extension "$ext"
+        grep -qx "$runtime" <<< "$EXT_RUNTIMES" \
+            || die "extension '$ext' does not support runtime '$runtime'"
+    done
+
+    # stage the extensions for /bin/create (typed handler stubs)
+    local scratch stage
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/kalf-create.XXXXXX")"
+    stage="$scratch/extensions"
+    local i=0
+    for ext in "${extensions[@]}"; do
+        i=$((i + 1))
+        stage_extension "$(extension_image "$ext")" "${i}-${ext}" "$stage"
+    done
+
+    # Create safety (kalfda-plan.md): /bin/create is runtime-owned code -
+    # someone else's. It never gets a writable mount of anything the user
+    # owns: it runs against a scratch dir (no network; the only writable
+    # thing is the scratch volume), with the staged extensions mounted
+    # read-only. The CLI copies, validates and places the output itself.
+    local create_args=(--interface "$iface")
+    local et
+    for et in "${eventtypes[@]}"; do create_args+=(--eventtype "$et"); done
+    for ext in "${extensions[@]}"; do create_args+=(--extension "$ext"); done
+
+    local run_args=(--rm --network none -v "$scratch:/work:Z")
+    [ -d "$stage" ] && run_args+=(-v "$stage:/extensions:ro,Z")
+    podman run "${run_args[@]}" "$(runtime_toolkit "$runtime")" \
+        /bin/create "${create_args[@]}" "/work/$name" >/dev/null
+
+    [ -d "$scratch/$name" ] || die "/bin/create produced nothing in $scratch/$name"
+
+    # Validate: regular files and directories only (no symlinks, no
+    # devices). Path escapes are impossible by construction - target
+    # paths are built from the scratch subtree by the CLI itself.
+    local bad
+    bad="$(find "$scratch/$name" \
+              \( -type l -o \( ! -type f -a ! -type d \) \) -print -quit)"
+    [ -z "$bad" ] || die "/bin/create produced a non-regular file (${bad#$scratch/}) - refusing"
+
+    # Place: refuse to overwrite anything that already exists
+    # (CLI-enforced, not runtime-promised).
+    local f rel dest
+    while IFS= read -r f; do
+        rel="${f#"$scratch/$name/"}"
+        dest="$target/$rel"
+        [ -e "$dest" ] && die "refusing to overwrite existing $dest"
+        mkdir -p "$(dirname "$dest")"
+        cp "$f" "$dest"
+    done < <(find "$scratch/$name" -type f)
+    rm -rf "$scratch"
+
+    echo "Created $target (user-owned files only)"
+    echo "Next: kalf materialize $name   # or: kalf build $name"
+}
+
+# --- materialize (manifest-guarded export) --------------------------------
+
+cmd_materialize() {
+    local force=false dir=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --force) force=true; shift ;;
+            --catalog) CATALOG="$2"; shift 2 ;;
+            *) dir="$1"; shift ;;
+        esac
+    done
+    dir="$(func_dir "${dir:-.}")"
+    compose_containerfile "$dir"
+
+    local name; name="$(func_name "$dir")"
+    local tmpimg; tmpimg="kalfda-src-$name"
+
+    # Build ONLY the "src" stage of the composed Containerfile - the same
+    # stages the on-cluster build runs, so local and cluster
+    # materialization are byte-identical by construction.
+    podman build --target src -f "$COMPOSED_CF" "${COMPOSED_ARGS[@]}" \
+        -t "$tmpimg" "$dir" >/dev/null
+
+    # export /src into a temp dir, then apply manifest-guarded
+    local cid tmp
+    cid="$(podman create "$tmpimg")"
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/kalf-export.XXXXXX")"
+    podman cp "$cid:/src/." "$tmp/" >/dev/null
+    podman rm "$cid" >/dev/null
+    podman rmi "$tmpimg" >/dev/null
+
+    [ -f "$tmp/.kalfda/manifest" ] || die "the runtime produced no .kalfda/manifest"
+
+    # the new manifest: one runtime-owned path per line
+    local -a new_paths=()
+    while IFS= read -r rel; do
+        [ -n "$rel" ] && new_paths+=("$rel")
+    done < "$tmp/.kalfda/manifest"
+
+    # 1. refuse to clobber locally-modified generated files (materialization
+    #    is idempotent, so "differs from the fresh copy" means user-edited -
+    #    or generated by an older runtime version)
+    local -a conflicts=()
+    local rel
+    for rel in "${new_paths[@]}"; do
+        if [ -f "$dir/$rel" ] && ! cmp -s "$dir/$rel" "$tmp/$rel"; then
+            conflicts+=("$rel")
+        fi
+    done
+    if [ "${#conflicts[@]}" -gt 0 ] && [ "$force" != true ]; then
+        printf 'ERROR: refusing to overwrite locally-modified generated files:\n' >&2
+        printf '  %s\n' "${conflicts[@]}" >&2
+        printf '(edited by hand, or generated by an older runtime version;\n' >&2
+        printf 'use --force to regenerate them)\n' >&2
+        rm -rf "$tmp"
+        exit 1
+    fi
+
+    # 2. snapshot everything the export may touch, so a mistake is
+    #    recoverable (keep the last 5)
+    local snapdir="$dir/.kalfda/snapshots" snap
+    mkdir -p "$snapdir"
+    snap="$snapdir/materialize-$(date +%Y%m%d-%H%M%S).tar"
+    local -a snap_paths=()
+    for rel in "${new_paths[@]}"; do
+        [ -e "$dir/$rel" ] && snap_paths+=("$rel")
+    done
+    if [ -f "$dir/.kalfda/manifest" ]; then
+        while IFS= read -r rel; do
+            [ -n "$rel" ] && [ -e "$dir/$rel" ] && snap_paths+=("$rel")
+        done < "$dir/.kalfda/manifest"
+    fi
+    [ -d "$dir/.kalfda/managed" ] && snap_paths+=(".kalfda/managed")
+    if [ "${#snap_paths[@]}" -gt 0 ]; then
+        tar -C "$dir" -czf "$snap" "${snap_paths[@]}" 2>/dev/null || true
+        ls -t "$snapdir"/materialize-*.tar | tail -n +6 | xargs -r rm -f
+    fi
+
+    # 3. prune: local manifest entries the new manifest no longer owns
+    if [ -f "$dir/.kalfda/manifest" ]; then
+        while IFS= read -r rel; do
+            [ -n "$rel" ] || continue
+            local keep=false p
+            for p in "${new_paths[@]}"; do [ "$p" = "$rel" ] && keep=true; done
+            if [ "$keep" != true ] && [ -e "$dir/$rel" ]; then
+                rm -f "$dir/$rel"
+                echo "Pruned stale generated file $rel"
+            fi
+        done < "$dir/.kalfda/manifest"
+    fi
+
+    # 4. apply: manifest-owned paths only - never a whole-tree copy (a
+    #    whole-tree copy would resurrect user-deleted files)
+    for rel in "${new_paths[@]}"; do
+        mkdir -p "$dir/$(dirname "$rel")"
+        cp "$tmp/$rel" "$dir/$rel"
+    done
+    # the manifest itself + the staged extension content (managed/ is
+    # platform-staged, never user-owned: exported wholesale)
+    mkdir -p "$dir/.kalfda"
+    cp "$tmp/.kalfda/manifest" "$dir/.kalfda/manifest"
+    rm -rf "$dir/.kalfda/managed"
+    [ -d "$tmp/.kalfda/managed" ] && cp -r "$tmp/.kalfda/managed" "$dir/.kalfda/managed"
+    rm -rf "$tmp"
+
+    echo "Materialized tree in $dir (generated files under .kalfda/, managed extensions under .kalfda/managed/)"
+    if [ -f "$snap" ]; then echo "Snapshot: $snap"; fi
+}
+
+# --- test / build / run / emit ---------------------------------------------
+
+cmd_test() {
+    local dir; dir="$(func_dir "${1:-.}")"
+    compose_containerfile "$dir"
+    local image; image="kalfda-test-$(func_name "$dir")"
+    # the "test" target of the SAME composed Containerfile: local and
+    # cluster test logic are byte-identical by construction; the src
+    # stage is layer-cached
+    podman build --target test -f "$COMPOSED_CF" "${COMPOSED_ARGS[@]}" \
+        -t "$image" "$dir" | tail -3
+    podman rmi "$image" >/dev/null
+}
+
+cmd_build() {
+    local dir; dir="$(func_dir "${1:-.}")"
+    compose_containerfile "$dir"
+    local image; image="$(func_name "$dir")"
+
+    # every managed build runs the tests before producing the artifact
+    cmd_test "$dir" >/dev/null
+    # full build: the composed Containerfile's default (final) target
+    podman build -f "$COMPOSED_CF" "${COMPOSED_ARGS[@]}" -t "$image" "$dir" >/dev/null
+    echo "Function image: $image (tests passed)"
+}
+
+cmd_run() {
+    local dir="" port="8080"
+    local -a env_args=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --env)     env_args+=(-e "$2"); shift 2 ;;
+            --env-file) env_args+=(--env-file "$2"); shift 2 ;;
+            -p|--port) port="$2"; shift 2 ;;
+            *) dir="$1"; shift ;;
+        esac
+    done
+    dir="$(func_dir "${dir:-.}")"
+    # configuration is flags, never read from the cluster: a developer
+    # laptop has no business reading the cluster's credentials
+    podman run --rm -p "$port":8080 "${env_args[@]}" "$(func_name "$dir")"
+}
+
+# POST a CloudEvents envelope to a locally-running function - exactly
+# the envelope the adapter/interceptor produces on the cluster (binary
+# mode: Ce-* headers, raw body).
+cmd_emit() {
+    local eventtype="" file="-" source="local-dev" id="42" port="8080"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --eventtype) eventtype="$2"; shift 2 ;;
+            --file)      file="$2"; shift 2 ;;
+            --source)    source="$2"; shift 2 ;;
+            --id)        id="$2"; shift 2 ;;
+            --port)      port="$2"; shift 2 ;;
+            *) die "unknown option $1" ;;
+        esac
+    done
+    [ -n "$eventtype" ] || die "--eventtype is required"
+
+    local data_arg
+    if [ "$file" = "-" ]; then
+        data_arg="@-"          # stdin
+    else
+        data_arg="@$file"
+    fi
+    curl -sS -X POST "http://localhost:$port/" \
+        -H "Ce-Type: $eventtype" \
+        -H "Ce-Source: $source" \
+        -H "Ce-Id: $id" \
+        -H 'Content-Type: application/octet-stream' \
+        --data-binary "$data_arg"
+    echo
+}
+
+case "${1:-}" in
+    create)         shift; cmd_create "$@" ;;
+    materialize)    shift; cmd_materialize "$@" ;;
+    test)           shift; cmd_test "$@" ;;
+    build)          shift; cmd_build "$@" ;;
+    run)            shift; cmd_run "$@" ;;
+    emit)           shift; cmd_emit "$@" ;;
+    *) usage ;;
+esac

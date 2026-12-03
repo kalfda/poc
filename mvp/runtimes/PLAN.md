@@ -22,11 +22,30 @@ the MVP hardening from the plan:
 * **Idempotency**: tested via content-hash comparison of two
   consecutive materializations
 
-`test-e2e.sh` covers: image builds, label round-trip, sandboxed
-`/bin/create`, two-part Containerfile composition, test target, full
-build, run + emit (both eventtypes), and the materialization
-invariants. `--with-quarkus` adds the quarkus-maven path (slower:
-maven).
+* **Eventtype templates** (schema `kalfda.org/eventtype/v1alpha1`):
+  extensions may make an eventtype *payload-typed*. The aws extension
+  now ships both a quarkus dependency fragment and go content: a
+  managed library (`events.S3Event`-shaped types, own go.mod) plus an
+  eventtype template whose `adapter` block is rendered into the
+  generated dispatch (bridging the runtime's envelope handler to a
+  lambda-style typed handler `onS3ObjectCreated(ctx, aws.S3Event)
+  error`) and whose `handlerStub`/`testStub` are rendered into
+  handler.go / handler_test.go at create time. Templates are data:
+  import merging (declared `imports:`/`stubImports:`/`testStubImports:`,
+  deduped), last-wins collisions across the ordered extension list,
+  and apiVersion skew checks are all owned by the base runtime
+  (tested). Default and template eventtypes flow through ONE dispatch
+  assembly path (`assembleDispatch`). `/bin/create` reads templates
+  from a caller-staged `/extensions/<order>-<name>/` root (the
+  create-time equivalent of the build preamble's `.kalfda/managed/`).
+
+`test-e2e.sh` covers: image builds, label round-trip, staged &
+sandboxed `/bin/create` (mixed eventtypes: one default, one typed),
+two-part Containerfile composition, test target, full build, run +
+emit (direct and typed dispatch), and the materialization invariants
+incl. template skew. `--with-quarkus` adds the quarkus-maven path
+(slower: maven) and confirms the aws extension's go content is
+ignored by the quarkus runtime.
 
 Not yet done (see plan below): fragment-version-conflict e2e for the
 Go variant of extension merging, `kalf`-CLI parity (byte-identical
