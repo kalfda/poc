@@ -112,6 +112,13 @@ and Containerfiles — no operator, no CRDs, no cluster.
    - `kalf create` = `/bin/create` (user files only — what the operator
      would seed a newly provisioned git repo with on FunctionRequest
      creation; no materialization, nothing generated is ever committed).
+     **Create safety**: `/bin/create` is someone else's code, so it never
+     gets a writable mount of anything the user owns — it runs against a
+     scratch directory (`--network none`), and `kalf` copies the produced
+     files out, validates them (regular files only, no symlinks), and
+     places them itself, refusing to overwrite anything existing. The
+     no-overwrite guarantee is enforced by the CLI, not promised by the
+     image.
 
 ## Usage
 

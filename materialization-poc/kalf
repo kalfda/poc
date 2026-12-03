@@ -233,17 +233,51 @@ cmd_create() {
         create_args+=(--extension "$ext")
     done
 
-    # /bin/create writes ONLY the files that belong in git (kalf.yaml -
-    # recording the runtime AND the ordered extension list - + handler
-    # stub). This is exactly what the operator would push to a newly
-    # provisioned function repository on Function CR creation - deliberately
-    # *without* materializing: generated boilerplate is never committed, it
-    # is always re-derived (kalf materialize locally, or the composed
-    # Containerfile's src stage in a build).
-    podman run --rm \
-        -v "$(pwd):/work:Z" \
+    # Create safety (see kalfda-plan.md): /bin/create is runtime-owned -
+    # i.e. someone else's - code, so it never gets a writable mount of
+    # anything the user owns. It runs against a scratch directory (no
+    # network; the only writable thing is the scratch volume), and `kalf`
+    # copies the produced files out, validates them, and places them
+    # itself - the no-overwrite guarantee is enforced by the CLI, not
+    # promised by the image. This is exactly the file set the operator
+    # would push to a newly provisioned git repository when seeding it via
+    # a FunctionRequest - deliberately *without* any materialization.
+    local scratch; scratch="$(mktemp -d "${TMPDIR:-/tmp}/kalf-create.XXXXXX")"
+    trap 'rm -rf "$scratch"' RETURN
+
+    podman run --rm --network none \
+        -v "$scratch:/work:Z" \
         "$toolkit" \
         /bin/create "${create_args[@]}" "/work/$name"
+
+    [ -d "$scratch/$name" ] || {
+        echo "ERROR: /bin/create produced nothing in $scratch/$name" >&2; exit 1;
+    }
+
+    # Validate what the image produced: regular files and directories
+    # only (no symlinks, no devices, ...). Path escapes are impossible by
+    # construction - we iterate the scratch subtree and build the target
+    # paths ourselves.
+    local bad
+    bad="$(find "$scratch/$name" \
+              \( -type l -o \( ! -type f -a ! -type d \) \) -print -quit)"
+    [ -z "$bad" ] || {
+        echo "ERROR: /bin/create produced a non-regular file (${bad#$scratch/}) - refusing" >&2; exit 1;
+    }
+
+    # Place the files: refuse to overwrite anything that already exists
+    # (CLI-enforced, not runtime-promised).
+    local f rel dest
+    while IFS= read -r f; do
+        rel="${f#"$scratch/$name/"}"
+        dest="$target/$rel"
+        if [ -e "$dest" ]; then
+            echo "ERROR: refusing to overwrite existing $dest" >&2; exit 1
+        fi
+        mkdir -p "$(dirname "$dest")"
+        cp "$f" "$dest"
+    done < <(find "$scratch/$name" -type f)
+
     echo "Created $target (only user-owned files; run 'kalf materialize $name' or 'kalf build $name' to materialize the tree)"
 }
 

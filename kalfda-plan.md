@@ -664,6 +664,37 @@ fresh build workspace, never over a checkout).
 dirty tree (user code is never touched), but the dirty state of any
 manifest-owned path triggers the refusal above.
 
+Create safety: what `kalf create` may touch
+-------------------------------------------
+
+`kalf create` executes `/bin/create` - runtime-owned, i.e. someone
+else's, code - on the developer's machine, so the same paranoia applies
+in mirror image: the toolkit's "must refuse to overwrite existing user
+files" is a trust claim, not an invariant, and the guards live in `kalf`,
+not in the image:
+
+* **Nothing user-owned is mounted writable.** `/bin/create` runs against
+  a scratch directory (an anonymous volume / empty temp dir), never
+  against a read-write mount of the checkout - so whatever the image
+does, it *cannot* touch the developer's tree. The run is additionally
+  hardened: no network (create has nothing to fetch), non-root user,
+  read-only rootfs where practical.
+* **Copy out, validate, then place.** After the run, `kalf` copies the
+  produced files out of the scratch dir, validates them - regular files
+  only, no symlinks, no path escapes, only the expected shape
+  (`kalf.yaml` + handler stubs) - and only then writes them into the
+target directory, with the CLI itself refusing to overwrite any
+  existing path. The no-overwrite guarantee is tooling-enforced, not
+  runtime-promised.
+
+The honest limit: the toolkit image is still *executed*, so this is
+blast-radius limitation (worst case: a wasted scratch dir), not a trust
+boundary - full trust in a runtime is the cluster-side admission
+question (which Runtimes get installed at all), not a local one. Note
+that on-cluster seeding via a `FunctionRequest` already runs `/bin/create`
+in exactly this sandboxed shape - a fresh build workspace, never over a
+checkout - so local `kalf create` merely matches the cluster's behavior.
+
 Two supporting conventions make the ownership visible rather than
 implicit:
 
