@@ -308,6 +308,29 @@ language toolchain image (e.g. `registry.access.redhat.com/hi/go:latest`):
   overwrite existing user files, and it
   deliberately does NOT materialize - materialization happens at build
   time (or via `kalf materialize`). This is what `kalf create` invokes.
+
+  **Stubs are written once and never rewritten.** A handler stub is
+  user-owned code that `/bin/create` writes exactly once, at function
+  creation - nothing ever rewrites it afterwards: not materialization
+  (runtime-owned files only), not `kalf materialize`'s export
+  (manifest-guarded, user files untouchable), not on-cluster seeding.
+  The ownership rule is thereby symmetric and complete: *runtime-owned
+  files are regenerated on every build; user-owned files are written
+  only by `/bin/create`, once.* The consequence is deliberate: a runtime
+  upgrading its stub template affects only new functions. Existing
+  functions keep compiling because what a stub must satisfy - the
+  handler signature - is part of the handler-interface contract
+  (`typed`/`cloudevents`/`http`), which is versioned and skew-checked
+  like everything else; a runtime wanting an incompatible stub shape is
+  a new interface version, and migrating to it is a user-side edit at
+  the user's pace. Stubs may go stylistically stale relative to current
+  runtime templates - cosmetic by construction, and the alternative
+  (platform-owned rewrites of user files) is exactly the two-sources
+  problem the authority rule exists to prevent. Corollary: appending an
+  eventtype to kalf.yaml does not produce a stub - the user writes the
+  new handler themselves (or a future `kalf add-eventtype` runs the same
+  once-only, refuse-to-overwrite logic for just that stub); a missing
+  handler is a build error naming the eventtype.
 * `/bin/materialize` - expects an existing function source tree
   (with `kalf.yaml`), and (re)generates all boilerplate: the language
   dependency manifest (`go.mod` / `pom.xml` - the *only* place versions
@@ -776,10 +799,23 @@ The rebuild condition is fully declarative and needs no event plumbing
 sooner):
 
 * The resolver/importer controller (see "Installing runtimes and
-  extensions") periodically (or on ImageStream
-  tag updates, when inputs are imported as ImageStreams) resolves each
+  extensions") resolves each
   Runtime's and each Extension's image inputs and records the digests in
-  the respective CR status:
+  the respective CR status. Cadence - event-first, poll as backstop:
+  ImageStream tag updates (where inputs are imported as ImageStreams)
+  and registry webhooks (where offered) drive resolution immediately;
+  periodic polling is the backstop for refs with no event source,
+  defaulting to 15 minutes; and a Function reconcile may request a
+  fresh resolution on demand, rate-limited per CR (e.g. at most once a
+  minute) so reconciles right after a tag move do not wait for the poll.
+  Mass-rebuild pacing (below) already batches fan-out, so a resolver
+  noticing a fleet-wide change all at once does not become a PipelineRun
+  stampede. The invariant that makes the cadence safe to leave tunable:
+  *staleness of `status.resolvedImages` only delays rebuild detection -
+  it never affects build correctness*, because every PipelineRun
+  resolves tags to digests fresh at creation time and FunctionBuild
+  records what was actually pulled. A stale resolver cannot produce a
+  wrong build, only a late one. Resolved input status looks like:
 
 ```
 Runtime/vendor-java status:
