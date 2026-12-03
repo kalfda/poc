@@ -1,0 +1,63 @@
+# An eventtype template (schema kalfda.org/eventtype/v1alpha1): how the
+# go runtime turns this eventtype into a *typed* handler.
+#
+# The extension ships DATA - this file - and the base runtime's
+# /bin/materialize renders it into the generated dispatch (the `adapter`
+# block, closing over the user's typed handler) and /bin/create renders
+# the `handlerStub` into handler.go at function creation. The runtime
+# owns the merge: deterministic import merging, last-wins on eventtype
+# collisions across extensions (kalf.yaml order), schema skew check on
+# apiVersion.
+#
+# Placeholders available in every block: @KALFDA_EVENTTYPE@ (the
+# eventtype string) and @KALFDA_METHOD@ (the derived method name,
+# onS3ObjectCreated).
+apiVersion: kalfda.org/eventtype/v1alpha1
+eventtype: com.amazonaws.s3.ObjectCreated
+
+# imports merged into the generated main.go (the adapter's context)
+imports:
+  - encoding/json
+  - kalfda.example/aws
+
+# imports merged into handler.go at create time (the stub's context)
+stubImports:
+  - kalfda.example/aws
+
+# rendered into the generated dispatch map in main.go: the bridge from
+# the runtime's envelope handler to the function's typed handler. The
+# signature mapping (lambda-style bare error -> wrapper response) is
+# deliberately the adapter's business.
+adapter: |
+    "com.amazonaws.s3.ObjectCreated": func(ctx context.Context, ev event.Event) (string, error) {
+        var e aws.S3Event
+        if err := json.Unmarshal(ev.Body, &e); err != nil {
+            return "", fmt.Errorf("decoding s3 event: %w", err)
+        }
+        if err := onS3ObjectCreated(ctx, e); err != nil {
+            return "", err
+        }
+        return fmt.Sprintf("processed %d s3 records", len(e.Records)), nil
+    },
+
+# rendered into handler.go at function creation (once-only, user-owned)
+handlerStub: |
+    // Handles events of type: @KALFDA_EVENTTYPE@
+    // Typed via the aws extension: the CloudEvents body is decoded into
+    // an events.S3Event-shaped structure before your handler runs.
+    func onS3ObjectCreated(ctx context.Context, s3Event aws.S3Event) error {
+        // TODO: process the s3 event (records are in s3Event.Records)
+        return nil
+    }
+
+# optional: rendered into handler_test.go at function creation
+testStub: |
+    func TestOnS3ObjectCreated(t *testing.T) {
+        if err := onS3ObjectCreated(context.Background(), aws.S3Event{}); err != nil {
+            t.Fatalf("onS3ObjectCreated failed: %v", err)
+        }
+    }
+testStubImports:
+  - context
+  - testing
+  - kalfda.example/aws

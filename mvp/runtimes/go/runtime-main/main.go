@@ -14,8 +14,16 @@
 // MVP hardening over the PoC (see mvp/runtimes/PLAN.md):
 //   - kalf.yaml carries an apiVersion, skew-checked here (hard-fail on
 //     newer, unknown fields within a supported version ignored)
-//   - eventtypes is a list: one type-safe handler method per eventtype,
+//   - eventtypes is a list: one handler method per eventtype,
 //     dispatched on the CloudEvents type (the "typed" interface)
+//   - eventtype templates (schema kalfda.org/eventtype/v1alpha1):
+//     extensions may carry a per-eventtype template making the handler
+//     *payload-typed* - the template's adapter block is rendered into
+//     the generated dispatch (bridging the runtime's envelope handler
+//     to the typed handler) and its handlerStub into handler.go at
+//     create time. Templates are data; the merge logic (import merging,
+//     last-wins collisions across the ordered extension list, apiVersion
+//     skew check) lives here, in the base runtime.
 //   - /bin/materialize writes a manifest of runtime-owned paths
 //     (.kalfda/manifest) and prunes stale entries from the previous
 //     manifest before regenerating
@@ -33,10 +41,23 @@ import (
 
 const runtimeDir = "/opt/kalfda/runtime"
 
+// extensionsStageDir is where the caller (kalf / the operator) stages
+// the selected extensions' /opt/kalfda content for /bin/create - the
+// create-time equivalent of the build preamble's
+// .kalfda/managed/<order>-<name>/ layout. /bin/create needs it to
+// render typed handler stubs for extension-provided eventtypes.
+// (Materialize does NOT read this: it reads the function tree's
+// .kalfda/managed/, staged by the preamble.)
+const extensionsStageDir = "/extensions"
+
 // supportedKalfYamlVersions: the kalf.yaml schema versions this runtime
 // understands. A newer declared version is a hard error, never
 // best-effort parsing.
 var supportedKalfYamlVersions = []string{"kalfda.org/function/v1alpha1"}
+
+// eventtypeAPIVersion: the eventtype-template schema version this
+// runtime understands (skew-checked like kalf.yaml's apiVersion).
+const eventtypeAPIVersion = "kalfda.org/eventtype/v1alpha1"
 
 type config struct {
 	apiVersion string
@@ -109,7 +130,7 @@ func parseKalfYaml(path string) (config, error) {
 }
 
 // methodName derives the handler method name from an eventtype:
-// com.acme.OrderShipped -> onOrderShipped (the plan's typed-interface
+// com.acme.OrderShipped -> onOrderShipped (the typed-interface
 // convention).
 func methodName(eventtype string) string {
 	last := eventtype
@@ -127,39 +148,193 @@ func methodName(eventtype string) string {
 	return b.String()
 }
 
-func copyTree(src, dst string) ([]string, error) {
-	var written []string
-	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() {
-			return err
+// ---------------------------------------------------------------------------
+// eventtype templates (schema kalfda.org/eventtype/v1alpha1)
+// ---------------------------------------------------------------------------
+
+type eventTypeTemplate struct {
+	path            string // for error messages
+	apiVersion      string
+	eventtype       string
+	imports         []string // merged into the generated main.go
+	stubImports     []string // merged into handler.go at create time
+	adapter         string   // rendered into the generated dispatch map
+	handlerStub     string   // rendered into handler.go at create time
+	testStub        string   // rendered into handler_test.go (optional)
+	testStubImports []string
+}
+
+// loadEventTypeTemplates scans a staged-extensions root
+// (<root>/<order>-<name>/eventtypes/<eventtype>.yaml), in order: later
+// directories override earlier ones on eventtype collision (last wins,
+// matching the fragment-merge convention - kalf.yaml's extension order
+// is the tiebreaker for same-eventtype template collisions).
+//
+// The same loader serves both roots: <src>/.kalfda/managed (materialize;
+// staged by the build preamble) and /extensions (create; staged by the
+// caller).
+func loadEventTypeTemplates(root string) (map[string]eventTypeTemplate, error) {
+	out := map[string]eventTypeTemplate{}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return out, nil
 		}
-		rel, _ := filepath.Rel(src, path)
-		out := filepath.Join(dst, rel)
-		if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
-			return err
+		return nil, err
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
 		}
-		data, err := os.ReadFile(path)
+		etDir := filepath.Join(root, e.Name(), "eventtypes")
+		files, err := os.ReadDir(etDir)
 		if err != nil {
-			return err
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, err
 		}
-		if err := os.WriteFile(out, data, 0o644); err != nil {
-			return err
+		for _, f := range files {
+			if f.IsDir() || !strings.HasSuffix(f.Name(), ".yaml") {
+				continue
+			}
+			path := filepath.Join(etDir, f.Name())
+			t, err := parseEventTypeTemplate(path)
+			if err != nil {
+				return nil, err
+			}
+			eventtype := strings.TrimSuffix(f.Name(), ".yaml")
+			if t.eventtype != "" && t.eventtype != eventtype {
+				return nil, fmt.Errorf("%s: eventtype %q does not match file name %q", path, t.eventtype, eventtype)
+			}
+			out[eventtype] = t
 		}
-		written = append(written, out)
-		return nil
-	})
-	return written, err
+	}
+	return out, nil
+}
+
+// parseEventTypeTemplate parses the small YAML subset the eventtype
+// template schema uses: scalars, `key: |` block scalars and `- item`
+// lists.
+func parseEventTypeTemplate(path string) (eventTypeTemplate, error) {
+	var t eventTypeTemplate
+	t.path = path
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return t, err
+	}
+
+	var listKey string
+	var blockKey string
+	var blockLines []string
+
+	setList := func(key string, item string) {
+		switch key {
+		case "imports":
+			t.imports = append(t.imports, item)
+		case "stubImports":
+			t.stubImports = append(t.stubImports, item)
+		case "testStubImports":
+			t.testStubImports = append(t.testStubImports, item)
+		}
+	}
+	flushBlock := func() {
+		if blockKey == "" {
+			return
+		}
+		val := dedent(blockLines)
+		switch blockKey {
+		case "adapter":
+			t.adapter = val
+		case "handlerStub":
+			t.handlerStub = val
+		case "testStub":
+			t.testStub = val
+		}
+		blockKey, blockLines = "", nil
+	}
+
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimRight(raw, "\r")
+		if blockKey != "" {
+			if line == "" || line[0] == ' ' || line[0] == '\t' {
+				blockLines = append(blockLines, line)
+				continue
+			}
+			flushBlock()
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if listKey != "" && strings.HasPrefix(trimmed, "- ") {
+			setList(listKey, strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")))
+			continue
+		}
+		listKey = ""
+		if strings.HasSuffix(trimmed, "|") {
+			blockKey = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(strings.TrimSuffix(trimmed, "|")), ":"))
+			blockLines = nil
+			continue
+		}
+		if k, v, ok := strings.Cut(trimmed, ":"); ok {
+			v = strings.TrimSpace(v)
+			switch strings.TrimSpace(k) {
+			case "apiVersion":
+				t.apiVersion = v
+			case "eventtype":
+				t.eventtype = v
+			default:
+				if v == "" {
+					listKey = strings.TrimSpace(k)
+				}
+			}
+		}
+	}
+	flushBlock()
+
+	if t.apiVersion != eventtypeAPIVersion {
+		return t, fmt.Errorf("%s: eventtype template apiVersion %q not supported by this runtime (supports %s)",
+			path, t.apiVersion, eventtypeAPIVersion)
+	}
+	return t, nil
+}
+
+// dedent strips the common leading whitespace of the block-scalar lines.
+func dedent(lines []string) string {
+	prefix := ""
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		p := l[:len(l)-len(strings.TrimLeft(l, " \t"))]
+		if prefix == "" || len(p) < len(prefix) {
+			prefix = p
+		}
+	}
+	var b strings.Builder
+	for _, l := range lines {
+		b.WriteString(strings.TrimPrefix(l, prefix))
+		b.WriteString("\n")
+	}
+	return strings.TrimRight(b.String(), "\n") + "\n"
 }
 
 // render substitutes @KEY@ placeholders from the given values.
 func render(tpl string, values map[string]string) string {
 	out := tpl
-	// deterministic order for multi-value substitution is not needed:
-	// keys are disjoint here
 	for k, v := range values {
 		out = strings.ReplaceAll(out, "@"+k+"@", v)
 	}
 	return out
+}
+
+// templateValues are the placeholders available in every template block.
+func templateValues(eventtype string) map[string]string {
+	return map[string]string{
+		"KALFDA_EVENTTYPE": eventtype,
+		"KALFDA_METHOD":    methodName(eventtype),
+	}
 }
 
 func readRuntimeName() string {
@@ -169,6 +344,10 @@ func readRuntimeName() string {
 	}
 	return parseSimpleYaml(string(data))["name"]
 }
+
+// ---------------------------------------------------------------------------
+// manifest: runtime-owned file list + pruning
+// ---------------------------------------------------------------------------
 
 // manifestPath is the runtime-owned file list, one path per line,
 // relative to the source root. Written on every materialize; read to
@@ -203,6 +382,69 @@ func writeManifest(src string, owned []string) error {
 	return os.WriteFile(filepath.Join(src, manifestRel), []byte(b.String()), 0o644)
 }
 
+// ---------------------------------------------------------------------------
+// dispatch assembly (ONE code path: default and template eventtypes
+// both flow through here)
+// ---------------------------------------------------------------------------
+
+// assembleDispatch renders the dispatch-map entries for the eventtype
+// list. For an eventtype with a template, the template's adapter block
+// is rendered (it bridges the runtime's envelope handler to the typed
+// handler) and the template's imports are collected for main.go.
+// Without a template, the default entry dispatches directly to the
+// generated envelope-shaped handler method.
+func assembleDispatch(eventtypes []string, templates map[string]eventTypeTemplate) (dispatch string, extraImports []string) {
+	var b strings.Builder
+	seen := map[string]bool{}
+	addImports := func(imports []string) {
+		for _, im := range imports {
+			if !seen[im] {
+				seen[im] = true
+				extraImports = append(extraImports, im)
+			}
+		}
+	}
+	for _, et := range eventtypes {
+		if t, ok := templates[et]; ok {
+			b.WriteString(render(t.adapter, templateValues(et)))
+			addImports(t.imports)
+		} else {
+			// the default "adapter": direct dispatch to the
+			// envelope-shaped handler method
+			fmt.Fprintf(&b, "\t%q: %s,\n", et, methodName(et))
+		}
+	}
+	return b.String(), extraImports
+}
+
+// ---------------------------------------------------------------------------
+// materialize
+// ---------------------------------------------------------------------------
+
+func copyTree(src, dst string) ([]string, error) {
+	var written []string
+	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		rel, _ := filepath.Rel(src, path)
+		out := filepath.Join(dst, rel)
+		if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(out, data, 0o644); err != nil {
+			return err
+		}
+		written = append(written, out)
+		return nil
+	})
+	return written, err
+}
+
 // doMaterialize generates all boilerplate for an existing function tree.
 //
 // Runtime-owned state: the generated files at the source root (main.go,
@@ -214,7 +456,8 @@ func writeManifest(src string, owned []string) error {
 // Extension inputs (one directory per composed extension, ordered) are
 // materialized into .kalfda/managed/<order>-<name>/ by the platform
 // preamble's src stage BEFORE this runs; their go.mod module paths are
-// merged into the generated root go.mod here.
+// merged into the generated root go.mod, and their eventtype templates
+// (managed/*/eventtypes/*.yaml) drive typed dispatch here.
 func doMaterialize(src string) error {
 	if _, err := os.Stat(filepath.Join(src, "kalf.yaml")); err != nil {
 		return fmt.Errorf("no kalf.yaml in %s (did you mean 'create'?)", src)
@@ -225,6 +468,18 @@ func doMaterialize(src string) error {
 	}
 
 	out := filepath.Join(src, ".kalfda")
+
+	// --- eventtype templates from the composed extensions ---
+	templates, err := loadEventTypeTemplates(filepath.Join(src, ".kalfda", "managed"))
+	if err != nil {
+		return err
+	}
+	for _, et := range cfg.eventtypes {
+		if _, ok := templates[et]; !ok {
+			continue
+		}
+		fmt.Printf("Typed eventtype %s (template from extension)\n", et)
+	}
 
 	// --- prune stale runtime-owned files from the previous manifest ---
 	oldOwned := readManifest(src)
@@ -261,12 +516,9 @@ func doMaterialize(src string) error {
 		}
 	}
 
-	// dispatch entries: one per eventtype, mapping the CloudEvents type
-	// to the user's type-safe handler method
-	var dispatch strings.Builder
-	for _, et := range cfg.eventtypes {
-		fmt.Fprintf(&dispatch, "\t%q: %s,\n", et, methodName(et))
-	}
+	// dispatch entries + template imports (one assembly path for
+	// default and template eventtypes alike)
+	dispatch, extraImports := assembleDispatch(cfg.eventtypes, templates)
 
 	mainTpl, err := os.ReadFile(filepath.Join(runtimeDir, "main.go.tpl"))
 	if err != nil {
@@ -274,7 +526,8 @@ func doMaterialize(src string) error {
 	}
 	mainGo := render(string(mainTpl), map[string]string{
 		"KALFDA_RUNTIME": cfg.runtime,
-		"DISPATCH":       dispatch.String(),
+		"DISPATCH":       dispatch,
+		"EXTRA_IMPORTS":  importLines(extraImports),
 	})
 
 	gitignore := "# managed by kalfda - do not edit\n/.kalfda/\n/go.mod\n/main.go\n/bin/\n"
@@ -317,10 +570,57 @@ func doMaterialize(src string) error {
 	return nil
 }
 
+// importLines renders go import lines (sorted, deduped) for the
+// generated main.go's @EXTRA_IMPORTS@ placeholder.
+func importLines(imports []string) string {
+	if len(imports) == 0 {
+		return ""
+	}
+	sort.Strings(imports)
+	var b strings.Builder
+	for _, im := range imports {
+		b.WriteString("\t\"" + im + "\"\n")
+	}
+	return b.String()
+}
+
+// ---------------------------------------------------------------------------
+// create
+// ---------------------------------------------------------------------------
+
+// default handler/test method blocks (used for eventtypes with no
+// extension template): the envelope-shaped typed interface.
+const defaultMethodBlock = `// Handles events of type: @KALFDA_EVENTTYPE@
+func @KALFDA_METHOD@(_ context.Context, ev event.Event) (string, error) {
+	return fmt.Sprintf("processed %s event (%d bytes)", ev.Type, len(ev.Body)), nil
+}
+
+`
+
+const defaultTestMethodBlock = `func Test@KALFDA_TESTNAME@(t *testing.T) {
+	res, err := @KALFDA_METHOD@(context.Background(), event.Event{
+		Type: "@KALFDA_EVENTTYPE@",
+		Body: []byte("test payload"),
+	})
+	if err != nil {
+		t.Fatalf("@KALFDA_METHOD@ failed: %v", err)
+	}
+	if res == "" {
+		t.Fatal("@KALFDA_METHOD@ returned an empty result")
+	}
+	t.Logf("@KALFDA_METHOD@ returned: %s", res)
+}
+
+`
+
 // doCreate initializes a new function directory with the user-owned
 // files - written exactly once, never overwritten (the ownership rule:
 // runtime-owned files are regenerated on every build; user-owned files
 // are written only by /bin/create, once).
+//
+// Extension inputs are read from the caller-staged /extensions root
+// (same layout as the build preamble's .kalfda/managed): only the
+// eventtype templates are consumed here, to render typed handler stubs.
 func doCreate(dir string, eventtypes, extensions []string, iface string) error {
 	meta := readRuntimeName()
 
@@ -332,6 +632,11 @@ func doCreate(dir string, eventtypes, extensions []string, iface string) error {
 	}
 	if len(eventtypes) == 0 {
 		eventtypes = []string{"http"}
+	}
+
+	templates, err := loadEventTypeTemplates(extensionsStageDir)
+	if err != nil {
+		return err
 	}
 
 	kalfYaml := "apiVersion: kalfda.org/function/v1alpha1\n" +
@@ -350,27 +655,49 @@ func doCreate(dir string, eventtypes, extensions []string, iface string) error {
 		return err
 	}
 
-	// per-eventtype method blocks: one type-safe handler (and test) per
-	// eventtype - the typed interface
-	renderMethods := func(tpl string, extra map[string]string) string {
-		var b strings.Builder
-		for _, et := range eventtypes {
-			m := methodName(et)
-			values := map[string]string{
-				"KALFDA_EVENTTYPE": et,
-				"KALFDA_METHOD":    m,
-				"KALFDA_RUNTIME":   meta,
-				"KALFDA_TESTNAME":  strings.ToUpper(m[:2]) + m[2:],
+	// handler methods: per-eventtype, from the extension's template
+	// (typed payload) or the runtime's default (envelope-shaped)
+	var methods, testMethods strings.Builder
+	handlerImports := map[string]bool{"context": true}
+	testImports := map[string]bool{}
+	anyDefault := false
+	for _, et := range eventtypes {
+		values := templateValues(et)
+		if t, ok := templates[et]; ok {
+			methods.WriteString(render(t.handlerStub, values))
+			for _, im := range t.stubImports {
+				handlerImports[im] = true
 			}
-			for k, v := range extra {
-				values[k] = v
+			if t.testStub != "" {
+				testMethods.WriteString(render(t.testStub, values))
+				for _, im := range t.testStubImports {
+					testImports[im] = true
+				}
 			}
-			b.WriteString(render(tpl, values))
+		} else {
+			anyDefault = true
+			methods.WriteString(render(defaultMethodBlock, values))
+			testMethods.WriteString(render(defaultTestMethodBlock, withTestName(values)))
+			for _, im := range []string{"fmt", "vendor.com/kalfda/go-runtime/event"} {
+				handlerImports[im] = true
+			}
+			for _, im := range []string{"context", "testing", "vendor.com/kalfda/go-runtime/event"} {
+				testImports[im] = true
+			}
 		}
-		return b.String()
 	}
-	handler := render(string(handlerTpl), map[string]string{"METHODS": renderMethods(methodBlock, nil)})
-	handlerTest := render(string(handlerTestTpl), map[string]string{"TEST_METHODS": renderMethods(testMethodBlock, nil)})
+	_ = anyDefault
+
+	handler := render(string(handlerTpl), map[string]string{
+		"KALFDA_RUNTIME": meta,
+		"IMPORTS_BLOCK":  importBlock(handlerImports),
+		"METHODS":        methods.String(),
+	})
+	handlerTest := render(string(handlerTestTpl), map[string]string{
+		"KALFDA_RUNTIME": meta,
+		"IMPORTS_BLOCK":  importBlock(testImports),
+		"TEST_METHODS":   testMethods.String(),
+	})
 
 	for name, content := range map[string]string{
 		"kalf.yaml":       kalfYaml,
@@ -393,31 +720,37 @@ func doCreate(dir string, eventtypes, extensions []string, iface string) error {
 	return nil
 }
 
-// methodTpl / testMethodTpl: the per-eventtype method blocks embedded in
-// handler.go / handler_test.go (the .tpl files carry @METHODS@ /
-// @TEST_METHODS@ placeholders where these blocks land).
-const methodBlock = `// Handles events of type: @KALFDA_EVENTTYPE@
-func @KALFDA_METHOD@(_ context.Context, ev event.Event) (string, error) {
-	return fmt.Sprintf("processed %s event (%d bytes)", ev.Type, len(ev.Body)), nil
+// withTestName adds the Go test-name casing placeholder
+// (onOrderCreated -> TestOnOrderCreated).
+func withTestName(values map[string]string) map[string]string {
+	m := methodName(values["KALFDA_EVENTTYPE"])
+	out := map[string]string{}
+	for k, v := range values {
+		out[k] = v
+	}
+	out["KALFDA_TESTNAME"] = strings.ToUpper(m[:2]) + m[2:]
+	return out
 }
 
-`
-
-const testMethodBlock = `func Test@KALFDA_TESTNAME@(t *testing.T) {
-	res, err := @KALFDA_METHOD@(context.Background(), event.Event{
-		Type: "@KALFDA_EVENTTYPE@",
-		Body: []byte("test payload"),
-	})
-	if err != nil {
-		t.Fatalf("@KALFDA_METHOD@ failed: %v", err)
+// importBlock renders a go import block from a set (or empty when the
+// set is empty - an empty import block would not compile).
+func importBlock(imports map[string]bool) string {
+	if len(imports) == 0 {
+		return ""
 	}
-	if res == "" {
-		t.Fatal("@KALFDA_METHOD@ returned an empty result")
+	var list []string
+	for im := range imports {
+		list = append(list, im)
 	}
-	t.Logf("@KALFDA_METHOD@ returned: %s", res)
+	sort.Strings(list)
+	var b strings.Builder
+	b.WriteString("import (\n")
+	for _, im := range list {
+		b.WriteString("\t\"" + im + "\"\n")
+	}
+	b.WriteString(")\n\n")
+	return b.String()
 }
-
-`
 
 func main() {
 	mode := "materialize"

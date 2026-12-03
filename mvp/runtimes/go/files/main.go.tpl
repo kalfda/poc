@@ -4,14 +4,15 @@ package main
 import (
 	"fmt"
 	"os"
-
+@EXTRA_IMPORTS@
 	"vendor.com/kalfda/go-runtime/event"
 	"vendor.com/kalfda/go-runtime/server"
 )
 
 // The user's handlers live in handler.go (one method per eventtype,
 // written once by /bin/create). The dispatch table maps the CloudEvents
-// type to each handler - the "typed" interface.
+// type to each handler - directly for envelope-shaped handlers, or via
+// the extension-provided adapter for payload-typed handlers.
 var dispatch = map[string]event.Handler{
 @DISPATCH@}
 

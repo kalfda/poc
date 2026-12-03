@@ -5,15 +5,8 @@ package main
 // the @KALFDA_RUNTIME@ runtime via `kalf materialize` / `kalf build`.
 //
 // One handler method per eventtype (the typed interface): each is
-// dispatched on the CloudEvents `type` value. New eventtypes are added
-// by editing kalf.yaml and writing the handler yourself - nothing ever
-// rewrites this file.
-
-import (
-	"context"
-	"fmt"
-
-	"vendor.com/kalfda/go-runtime/event"
-)
-
-@METHODS@
+// dispatched on the CloudEvents `type` value - envelope-shaped, or
+// payload-typed when the eventtype comes from an extension that ships
+// an eventtype template. New eventtypes are added by editing kalf.yaml
+// and writing the handler yourself - nothing ever rewrites this file.
+@IMPORTS_BLOCK@@METHODS@

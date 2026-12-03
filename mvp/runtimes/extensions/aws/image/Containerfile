@@ -1,11 +1,18 @@
 # The aws extension image: pure DATA, no code. What it contributes to
-# every function composing it is a declarative dependency fragment
-# (schema kalfda.org/dependencies/v1alpha1), merged by the quarkus-maven
-# runtime's /bin/materialize into the generated pom.xml.
+# every function composing it depends on the runtime: a declarative
+# dependency fragment (schema kalfda.org/dependencies/v1alpha1) merged
+# by the quarkus-maven runtime's /bin/materialize into the generated
+# pom.xml, and - for the go runtime - a managed library (events.S3Event-
+# shaped types, with its own go.mod) plus an eventtype template (schema
+# kalfda.org/eventtype/v1alpha1) that makes
+# com.amazonaws.s3.ObjectCreated a *typed* eventtype: the go runtime's
+# materialization renders the template's adapter into the generated
+# dispatch, closing over the function's typed handler.
 #
 # Extension contract: all content lives under /opt/kalfda; the platform's
 # materialization preamble copies that root into
-# /src/.kalfda/managed/<order>-<name>/ of the function tree.
+# /src/.kalfda/managed/<order>-<name>/ of the function tree. Each
+# runtime reads what it understands and ignores the rest.
 FROM scratch
 
 # OCI labels: the authoritative, machine-readable self-description of this
@@ -16,9 +23,11 @@ LABEL \
   app.kalfda.org/name="aws" \
   app.kalfda.org/stream="1.0" \
   app.kalfda.org/default="true" \
-  app.kalfda.org/runtimes="quarkus-maven" \
+  app.kalfda.org/runtimes="quarkus-maven,go" \
   app.kalfda.org/eventtypes="com.amazonaws.s3.ObjectCreated,com.amazonaws.s3.ObjectDeleted" \
   app.kalfda.org/fragment-schema-version="kalfda.org/dependencies/v1alpha1" \
-  app.kalfda.org/required-config='[{"name":"AWS_REGION","required":true,"description":"AWS region the SDK clients use"}]' 
+  app.kalfda.org/required-config='[{"name":"AWS_REGION","required":true,"description":"AWS region the SDK clients use"}]'
 
 COPY fragment.yaml /opt/kalfda/fragment.yaml
+COPY go.mod s3event.go /opt/kalfda/
+COPY eventtypes/ /opt/kalfda/eventtypes/

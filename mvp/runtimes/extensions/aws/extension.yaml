@@ -8,4 +8,5 @@
 name: aws
 runtimes:
   - quarkus-maven
+  - go
 image: localhost/kalfda-ext-aws:1.0
