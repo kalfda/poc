@@ -1364,6 +1364,9 @@ spec:
     env:
       - name: TARGET_BUCKET
         value: orders-export
+      - name: API_TOKEN
+        valueFrom:
+          secretKeyRef: { name: foo_processor-api, key: token }
     envFrom:
       - configMapRef: { name: foo_processor-config }
   credentials:
@@ -1875,16 +1878,20 @@ configuration), never in the Function CR (override-free), never inline
 in any spec (secrets in CRs are an etcd/audit-log/`oc get` anti-pattern).
 Its home is the **FunctionDeployment** (see its spec above):
 
-* `config.env` / `config.envFrom` (ConfigMap refs only) for plain
-  values - bucket names, feature flags, log levels. A config change is a
-  pod roll, never a rebuild, and staging/prod deployments of one
-  Function legitimately differ here - which is exactly why it cannot
-  live in the repo.
-* `credentials` for everything secret - through the Credential CR, not
-  raw Secret refs: one policy seam, one rotation story. The plain
-  `secret` kind (an opaque admin-managed Secret) covers arbitrary API
-  tokens and other non-external-system secrets, so there is exactly one
-  path for secrets, not two.
+* `config.env` / `config.envFrom` for plain values - bucket names,
+  feature flags, log levels - including raw `secretKeyRef`/
+  `secretRef` entries for arbitrary secrets (API tokens, internal
+  service credentials). A config change is a pod roll, never a rebuild,
+  and staging/prod deployments of one Function legitimately differ here
+  - which is exactly why it cannot live in the repo. (Why raw Secret
+  refs are allowed rather than routing everything through Credentials:
+  see the trust model below.)
+* `credentials` for *external-system identities* - through the
+  Credential CR, where the policy seam, the admin tooling and the
+  rotation story live (`aws-irsa`, `sasl-plain`, `mtls`, `strimzi-user`,
+  ...). A Credential here would be pure ceremony for anything else:
+  with `permittedFunctions` defaulting to namespace-open, a
+  `secret`-kind Credential adds no policy over the Secret it wraps.
 
 **Why the Credential CR is reused for data access (not just Triggers).**
 The CR's essence is not "trigger source permission" but *admin-managed
@@ -1907,12 +1914,26 @@ spec:
                              # list restricts to named functions
 ```
 
-Secret-kind credentials (`sasl-plain`, `mtls`, the plain `secret`
-kind, ...) are resolved by the operator into a mounted Secret at
+Secret-kind credentials (`sasl-plain`, `mtls`, ...) are resolved by the
+operator into a mounted Secret at
 `/var/run/kalfda/credentials/<name>/`, with the path exported as
 `KALFDA_CREDENTIAL_<NAME>_PATH` - files, not env values (the standard
 secrets-as-volumes-not-env hygiene); rotation follows the existing rule
 (update the Secret, roll the pod).
+
+**The trust model for raw Secret refs.** Allowing them is the standard
+Kubernetes deal, not a new hole: creating a workload that mounts a
+Secret has never required read-Secret RBAC (a Pod creator can mount any
+Secret in the namespace by name - kubelet, or here the operator, does
+the mounting). A FunctionDeployment creator therefore has exactly the
+power a Pod creator has, and trust is namespace-scoped, like Pods. The
+Credential CR is accordingly not a *security* wrapper for opaque
+secrets - it is the *policy and tooling* seam for external-system
+identities (source permissions, IRSA, provisioned Kafka users).
+Enterprises that want the Credential path to be the only one restrict
+raw Secret refs - on FunctionDeployments and Pods alike - via
+admission policy: a cluster-policy concern the platform deliberately
+does not re-implement.
 
 Two constraints worth stating rather than hiding:
 
