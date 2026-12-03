@@ -1867,6 +1867,74 @@ runtime's type-keyed dispatch table); the CRD shape leaves room for
 many-to-many (shared sources, competing consumers) without a schema
 break.
 
+HTTP triggers
+-------------
+
+Queue-mode triggers bind a function to a source that exists
+independently of the platform; an http trigger is the degenerate case -
+the Trigger *is* the source. The shape follows from that:
+
+```
+apiVersion: kalfda.org/v1alpha1
+kind: Trigger
+metadata:
+  name: orders-api
+  namespace: foobar
+spec:
+  functionRef: foo_processor
+  invocationMode: http
+  # no source: nothing external to bind to. An optional path prefix
+  # routes only requests under it to the function (useful when phase-2
+  # multiple Triggers share one function):
+  # source:
+  #   path: /orders
+```
+
+* **No source, no credentialRef.** `source` is omitted (or carries only
+  the optional `path`), and `credentialRef` is absent: Trigger
+  credentials exist to let the function *reach* a source, and in http
+  mode there is nothing to reach. `permittedSources` and the whole
+  Credential check simply do not apply. (The function's *outbound*
+  identities - reading the S3 bucket it was called about - are
+  FunctionDeployment `credentials`, same as any mode.)
+* **The route is derived, not declared.** The operator emits the
+  InterceptorRoute (see "Serving machinery") named after the Trigger,
+  and the resulting URL - derived from Trigger name, namespace and the
+  cluster's ingress domain - is recorded in Trigger.status alongside
+  the usual resolved serving state. No spec field names a hostname;
+  collision-free by construction, and the URL is observed state like
+  everything else the platform derives.
+* **Delivery semantics are synchronous.** There is no retry, no DLQ, no
+  `delivery` block: a response *is* the delivery outcome, and retry
+  policy belongs to the caller (the client, the gateway, whatever fronted
+  the route). This is why the InvocationMode's `delivery` knobs exist
+  only for queue modes. Scale-to-zero makes the first request slow, not
+  lost - the interceptor holds it during cold start (see "Serving
+  machinery"); `minScale: 1` is the escape hatch.
+* **Payload contract is the handler interface's business.** `typed` and
+  `cloudevents` interface functions expect CloudEvents envelopes
+  (`Ce-Type` dispatch - external callers must send one; `kalf emit` is
+  the local reference for the exact shape); `http`-interface functions
+  see the raw exchange, path, headers and all. The optional `source.path`
+  prefix matters only for the latter - and for routing, never for
+  dispatch.
+
+**Caller authentication: phase 1 delivers none, deliberately.** The
+"cross-cutting concerns are managed" pitch is about what runs *inside*
+the function container - the observability envelope, graceful shutdown,
+the wrapper itself. Caller-facing authn is a property of the *route*, and
+enterprises already own route-shaped machinery for it: their gateway,
+their OAuth proxy, their service mesh, their cluster ingress policy. The
+platform does not reinvent that layer; the InterceptorRoute is ordinary
+cluster ingress, so whatever fronts the cluster's routes fronts http
+functions, and `NetworkPolicy`/ingress policy remain the boundaries for
+who may reach the route at all. The Trigger CRD deliberately leaves
+room for an `auth` field (a platform-managed authn layer in front of the
+route - pluggable, in the spirit of overridable adapter images) if and
+when a concrete demand exists; it is not MVP, and the honest phase-1
+statement is: an http trigger with no gateway in front is an
+unauthenticated endpoint in the function's namespace.
+
 Adapters
 --------
 
@@ -1937,7 +2005,8 @@ Serving machinery: KEDA everywhere
 One autoscaling substrate for all modes; Knative is deliberately not used:
 
 * `http` triggers (which covers all handler interfaces - `http`,
-  `cloudevents`, or any named eventtype delivered over http): Deployment
+  `cloudevents`, or any named eventtype delivered over http; see "HTTP
+  triggers" for the Trigger shape and the derived route): Deployment
   + an `InterceptorRoute` (routing + request-rate/concurrency scaling
   metric) + a plain core `ScaledObject` with an `external-push` trigger
   pointing at the HTTP add-on's external scaler - scaling to zero. (The
