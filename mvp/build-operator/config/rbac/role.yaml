@@ -1,0 +1,53 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: manager-role
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - build.kalfda.org
+  resources:
+  - builds
+  - buildsources
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - build.kalfda.org
+  resources:
+  - builds/status
+  - buildsources/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - build.kalfda.org
+  resources:
+  - extensions
+  - runtimes
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - git.kalfda.org
+  resources:
+  - repositoryclaims
+  verbs:
+  - get
+  - list
+  - watch

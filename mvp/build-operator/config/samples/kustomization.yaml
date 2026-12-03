@@ -1,0 +1,7 @@
+## Append samples of your project ##
+resources:
+- build_v1alpha1_buildsource.yaml
+- build_v1alpha1_build.yaml
+- build_v1alpha1_runtime.yaml
+- build_v1alpha1_extension.yaml
+# +kubebuilder:scaffold:manifestskustomizesamples

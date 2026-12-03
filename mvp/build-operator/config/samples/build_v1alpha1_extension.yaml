@@ -1,0 +1,9 @@
+apiVersion: build.kalfda.org/v1alpha1
+kind: Extension
+metadata:
+  labels:
+    app.kubernetes.io/name: build-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: extension-sample
+spec:
+  # TODO(user): Add fields here
