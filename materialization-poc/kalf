@@ -41,6 +41,11 @@ Usage:
                                          tests first, like every managed
                                          build)
   kalf run [dir]                         Run the built function image locally
+  kalf emit --eventtype TYPE [--file F]  POST a CloudEvents envelope to the
+         [--source S] [--id I] [--port P]  locally-running function's :8080
+                                         (the same envelope shape the
+                                         adapter/interceptor delivers on
+                                         the cluster)
 EOF
     exit 1
 }
@@ -360,6 +365,42 @@ cmd_run() {
     podman run --rm -p 8080:8080 "$(func_name "$dir")"
 }
 
+# kalf emit: POST a CloudEvents envelope to a locally-running function.
+# Binary-mode content (Ce-* headers, raw body) is the http-mode wire
+# format every function speaks locally - whatever its Trigger's
+# invocation mode would be on the cluster, since the adapter fallback
+# means the function container is always the http wrapper (see
+# kalfda-plan.md, "Local execution: kalf run and kalf emit").
+cmd_emit() {
+    local eventtype="" file="-" source="local-dev" id="42" port="8080"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --eventtype) eventtype="$2"; shift 2 ;;
+            --file)      file="$2"; shift 2 ;;
+            --source)    source="$2"; shift 2 ;;
+            --id)        id="$2"; shift 2 ;;
+            --port)      port="$2"; shift 2 ;;
+            *) echo "ERROR: unknown option $1" >&2; exit 1 ;;
+        esac
+    done
+    [ -n "$eventtype" ] || { echo "ERROR: --eventtype is required" >&2; exit 1; }
+
+    local body
+    if [ "$file" = "-" ]; then
+        body="$(cat)"
+    else
+        body="$(cat "$file")"
+    fi
+
+    curl -sS -X POST "http://localhost:$port/" \
+        -H "Ce-Type: $eventtype" \
+        -H "Ce-Source: $source" \
+        -H "Ce-Id: $id" \
+        -H 'Content-Type: application/octet-stream' \
+        --data-binary "$body"
+    echo
+}
+
 case "${1:-}" in
     build-runtime)  shift; cmd_build_runtime "$@" ;;
     build-extension) shift; cmd_build_extension "$@" ;;
@@ -368,5 +409,6 @@ case "${1:-}" in
     test)           shift; cmd_test "$@" ;;
     build)          shift; cmd_build "$@" ;;
     run)            shift; cmd_run "$@" ;;
+    emit)           shift; cmd_emit "$@" ;;
     *) usage ;;
 esac

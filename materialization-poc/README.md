@@ -125,6 +125,14 @@ and Containerfiles — no operator, no CRDs, no cluster.
      target) — but running the `test` target first, like every managed
      build would on the cluster (the PipelineRun builds tests before
      push; a failing test fails the build).
+   - `kalf run` + `kalf emit` = run the built image on :8080 and POST
+     CloudEvents envelopes at it (`Ce-Type` routing). Every function
+     speaks http locally, whatever its Trigger's invocation mode would
+     be on the cluster — the adapter fallback means the function
+     container is always the http wrapper. `kalf emit` delivers exactly
+     the envelope shape the adapter/interceptor delivers on the cluster;
+     config comes as `--env`/`--env-file` flags, never read from the
+     cluster.
    - `kalf create` = `/bin/create` (user files only — kalf.yaml, handler
      stub + test stub — what the operator
      would seed a newly provisioned git repo with on FunctionRequest
@@ -154,10 +162,11 @@ cd materialization-poc
 ./kalf test functions/acme-processor         # run the unit tests
 ./kalf build functions/acme-processor     # test + build the function image
 ./kalf run functions/acme-processor       # run it on :8080
-
-curl -H 'Ce-Type: com.acme.OrderShipped' -H 'Ce-Source: test' -d 'hello' localhost:8080/
-# {"result":"audit[com.acme.OrderShipped from test]: HELLO"}
+./kalf emit --eventtype com.acme.OrderShipped --source local-dev <<< 'hello'
+# {"result":"audit[com.acme.OrderShipped from local-dev]: HELLO"}
 #          ^^^^^ from the acme managed-library extension
+#          (kalf emit POSTs a CloudEvents envelope - the same shape the
+#           adapter/interceptor delivers on the cluster)
 
 # Quarkus/Funqy function composing the aws fragment extension:
 ./kalf materialize functions/s3-processor     # -> pom.xml (funqy + junit + aws BOM/deps)
@@ -165,7 +174,7 @@ curl -H 'Ce-Type: com.acme.OrderShipped' -H 'Ce-Source: test' -d 'hello' localho
 ./kalf build functions/s3-processor       # maven build (downloads deps)
 ./kalf run functions/s3-processor
 
-curl -X POST -d '"a new file in the bucket"' localhost:8080/onObjectCreated
+./kalf emit --eventtype com.amazonaws.s3.ObjectCreated <<< '"a new file in the bucket"'
 # "s3 processor got: a new file in the bucket"
 ```
 

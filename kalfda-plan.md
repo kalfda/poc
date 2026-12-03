@@ -768,6 +768,55 @@ specifies the runtime, the ordered extension list and the template
 configuration - never any image versions; each FunctionBuild records the
 resolved inputs it actually used.
 
+Local execution: `kalf run` and `kalf emit`
+---------------------------------------------
+
+Running a function locally needs no new machinery either - and no mode
+awareness, for a structural reason: in phase 1 the function container is
+*always* the plain http wrapper (adapters are the universal fallback;
+the wrapper dispatches on `Ce-Type`, whatever the Trigger's invocation
+mode will be on the cluster). Every function therefore speaks http on
+`:8080` locally, and local execution is two thin commands:
+
+```
+kalf run [dir]    # full build of the composed Containerfile (same as
+                  # `kalf build`: tests first - layers cached after a
+                  # green `kalf test`) + podman run -p 8080:8080
+
+kalf emit --eventtype com.acme.OrderCreated [--file payload.json] \
+          [--source local-dev] [--id 42]
+                  # POST a CloudEvents envelope to :8080 - exactly the
+                  # envelope the adapter/interceptor produces on the
+                  # cluster, so local and cluster delivery differ only
+                  # in transport, never in payload shape
+```
+
+* `kalf emit` exercises the `typed` and `cloudevents` interfaces (named
+eventtypes arrive in the envelope, `type:` set to the eventtype name);
+  `http`-interface functions see the raw exchange - plain `curl`.
+* Configuration follows the FunctionDeployment's shape as flags
+  (`--env KEY=VAL`, `--env-file .env.local`) - deliberately never read
+  from the cluster (a developer laptop has no business reading the
+  cluster's credentials; see "Credentials and policy").
+* Logs go to stdout; graceful shutdown on Ctrl-C (the wrapper contract's
+  observability/shutdown envelope is exercised locally for free).
+
+**Phase-2 mode awareness (native modes).** A native-mode wrapper (an
+in-process SQS consumer) does not speak http, so `kalf run` grows two
+options then: `--mode http` (force the http wrapper - always available,
+since every runtime must implement the http invocation mode for the
+adapter fallback; the guarantee that every function stays locally
+runnable forever) and `--emulate sqs` (run an emulated source - a
+localstack/testcontainers-style container the platform starts and feeds
+- for exercising consumer glue: batching, ack-on-success, redelivery).
+Emulation is a podman-compose concern and deliberately later; the http
+fallback is the contract.
+
+**Hot reload is not MVP.** Fast iteration is `kalf test` (layer-cached)
+plus `kalf run`; a hot-reload loop would be a new toolkit entry point
+(`/bin/dev` - e.g. Quarkus dev mode), runtime-owned like every other
+entry point, if a runtime wants to offer it.
+
 Testing
 -------
 
