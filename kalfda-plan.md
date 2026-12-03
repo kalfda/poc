@@ -225,7 +225,7 @@ Which instructs the operator to setup a git repository (may eventually
 support various backends; note the separate `git.kalfda.org` API group -
 git provisioning is an independent operator, PoC'd separately in git-poc/), perhaps there may be a SourceRepositoryClaimConfiguration or something that would allow users to upload their own gpg public key in advance for all their future repository claims, so the provisioned repositories can be pulled by their key.)
 
-Once provisioned, the Function status gets updated with the repository claim reference (including the Repository's observed `defaultBranch` - the bare repo's HEAD - which the implicit FunctionDeployment's selector builds and tracks), so the user can see the git clone URL in the Function.
+Once provisioned, the Function status gets updated with the repository claim reference (including the Repository's observed `defaultBranch` - the bare repo's HEAD - which the seeded FunctionDeployment's selector builds and tracks - see the FunctionDeployment section: the operator seeds an explicit, user-patchable deployment), so the user can see the git clone URL in the Function.
 
 A Function CR can also be created with an existing git repository 
 ```
@@ -250,9 +250,9 @@ two ways a new function comes into existence:
 
 The materialization and building process:
 
-The core principle is that the committed source code of a function never contains any explicit versions (no go.mods, pom.xmls ...) and no boilerplate code (e.g. the http server bits). The source code contains a kalf.yaml, which is the *single source of truth* for everything that affects materialization: the runtime reference, the ordered list of extensions, the handler interface, and the list of eventtypes (the template configuration).
+The core principle is that the committed source code of a function never contains any explicit versions (no go.mods, pom.xmls ...) and no boilerplate code (e.g. the http server bits). The source code contains a kalf.yaml, which is the *single source of truth* for everything that affects materialization: the runtime reference, the ordered list of extensions, the handler interface, the list of eventtypes (the template configuration), and the function author's own required-config declarations (see "Required configuration" - declarations only, never values).
 
-Authority rule: kalf.yaml is authoritative *because it travels with the code that is actually built* - there is no second copy to disagree with. The operator reads kalf.yaml from the repository and reflects it into the Function CR status (observed runtime, observed extensions, observed interface, observed eventtypes, observed source revision), Flux-style. Changing the runtime, extensions, interface or eventtypes means editing kalf.yaml and pushing; the platform follows the repo. Per-build and per-deployment overrides (if ever needed) belong to FunctionBuild and FunctionDeployment respectively - never to the Function CR. Everything that must not trigger a rebuild (concrete source binding, delivery options, credentials) lives in the Trigger, outside the repo entirely.
+Authority rule: kalf.yaml is authoritative *because it travels with the code that is actually built* - there is no second copy to disagree with. The operator reads kalf.yaml from the repository and reflects it into the Function CR status (observed runtime, observed extensions, observed interface, observed eventtypes, observed source revision, and the function's effective config contract - see "Required configuration"), Flux-style. Changing the runtime, extensions, interface or eventtypes means editing kalf.yaml and pushing; the platform follows the repo. Per-build and per-deployment overrides (if ever needed) belong to FunctionBuild and FunctionDeployment respectively - never to the Function CR. Everything that must not trigger a rebuild (concrete source binding, delivery options, credentials) lives in the Trigger, outside the repo entirely.
 
 kalf.yaml is parsed by three consumers that version independently of each
 other - the operator, the runtime's `/bin/materialize`, and the `kalf`
@@ -506,6 +506,11 @@ boms:          # -> merged into the generated <dependencyManagement>
 dependencies:  # -> merged into the generated <dependencies>
               #    (versions managed by the imported BOMs)
   - io.quarkiverse.amazonservices:quarkus-amazon-s3
+requiredConfig:  # -> imported into the Extension CR; part of each
+               #    function's effective config contract (see
+               #    "Required configuration")
+  - name: AWS_REGION
+    description: AWS region the SDK clients use
 ```
 
 An Extension is a separate cluster-scoped CRD (not a field of the
@@ -798,7 +803,10 @@ eventtypes arrive in the envelope, `type:` set to the eventtype name);
 * Configuration follows the FunctionDeployment's shape as flags
   (`--env KEY=VAL`, `--env-file .env.local`) - deliberately never read
   from the cluster (a developer laptop has no business reading the
-  cluster's credentials; see "Credentials and policy").
+  cluster's credentials; see "Credentials and policy"). On first run it
+  generates a commented `.env` skeleton from the function's merged
+  config contract (see "Required configuration") and warns when
+  required keys are unset.
 * Logs go to stdout; graceful shutdown on Ctrl-C (the wrapper contract's
   observability/shutdown envelope is exercised locally for free).
 
@@ -878,7 +886,7 @@ at-a-glance mass-breakage signal the conditions list is curated for.)
 
 Two deliberate non-features:
 
-* **No skip knob.** Neither the operator's fan-out rebuilds nor implicit
+* **No skip knob.** Neither the operator's fan-out rebuilds nor seeded
   deployments may skip tests - the fleet-protection property is the
   point of running them. If iterating on build mechanics ever demands
   it, the narrow honest shape is a `skipTests` flag on *user-created*
@@ -1010,7 +1018,8 @@ FunctionBuild/foo_processor-8f2ab status:
   consequence of extensions being function-selected. During such mass
   rebuilds, Functions surface a `BuildOutdated` condition so users can see
   *why* their function is being rebuilt.
-* Failed builds never roll the implicit FunctionDeployment: it stays on
+* Failed builds never roll any FunctionDeployment (seeded or
+  user-created): it stays on
   the Function's latest *successful* build. When a new runtime input
   breaks functions (template drift, schema skew, behavioral
   incompatibility), the failure signal is a distinct `BuildFailing`
@@ -1149,11 +1158,11 @@ Function's deployments *is* the set of branches worth building:
   nothing to push-triggered builds - a pinned deployment is explicitly
   not tracking.
 
-The phase-1 implicit FunctionDeployment's selector uses the *repo's
+The seeded FunctionDeployment's selector uses the *repo's
 default branch*, observed - the git plane's Repository status reports
 `defaultBranch` (the bare repo's HEAD), reflected into Function status
 Flux-style like the rest of the observed state. No spec field anywhere;
-phase-2 explicit deployments select any branch via
+additional user-created deployments select any branch via
 `buildSelector.branch`.
 
 **Coalescing (rapid push loops).** The operator tracks, per (function,
@@ -1346,8 +1355,10 @@ spec:
 
 The operator creates the RepositoryClaim, waits for the repository,
 seeds it by invoking the runtime's `/bin/create`, and creates the
-Function pointing at the claim; status reports the created Function and
-the clone URL. After completion the request is an inert record (deleting
+Function pointing at the claim *and its seeded FunctionDeployment*
+(see the FunctionDeployment section); status reports the created
+Function, the deployment, and the
+clone URL. After completion the request is an inert record (deleting
 it deletes nothing) - the same request/realization split as
 RepositoryClaim -> Repository, one level up. The local flow never touches
 it: `kalf create` + push + apply a Function works exactly as before.
@@ -1537,6 +1548,26 @@ Function with different buildRefs plus a traffic split. It also separates
 "what runs" (FunctionDeployment: KEDA objects, the Trigger's wiring
 target, replica policy) from "what was built" (FunctionBuild).
 
+**FunctionDeployments are explicit from day 1 - the operator seeds, it
+does not own.** On Function creation the operator seeds one
+FunctionDeployment (a degenerate gate-less `buildSelector` on the repo's
+observed default branch, `minScale: 0`, owner-referenced to the
+Function), so the simple flow stays zero-config - but it is a
+first-class, user-visible, user-patchable CR from the first release,
+never operator-private state. This is not just hygiene: it is where
+function-owned configuration (below) lives, so there is no phase in
+which a running function has no user-owned home for its `config`,
+`credentials` or `minScale`. Field ownership is server-side-apply
+discipline from day one: the operator's field manager writes only what
+it seeds (`functionRef`, the selector, the ownerReference); `config`,
+`credentials`, `minScale` and `buildRef` are user-owned fields the
+operator never writes. Phase 2 then adds *more* deployments (canary,
+branch selectors, gates) - not a migration of an implicit object into
+an explicit one; the schema and the ownership rules never change.
+Deleting the Function cascades to its seeded deployment; deleting just
+the deployment stops serving while builds and history remain - a
+visible decision, not a surprise.
+
 The two promotion styles have deliberately different standing:
 
 * `buildRef` is the *promotion mechanism* - an immutable reference to one
@@ -1645,7 +1676,7 @@ certification CRD with provenance) is a later hardening, not a missing
 primitive.
 
 **The roll log.** Every transition of "what is running" - selector roll,
-explicit `buildRef` promotion, phase-1 implicit roll, rollback - is
+explicit `buildRef` promotion, a roll of the seeded deployment, rollback - is
 appended to a capped ring in `FunctionDeployment.status` (e.g. the last
 20 entries):
 
@@ -1655,7 +1686,7 @@ status:
     - at: "2025-01-14T10:03:11Z"
       from: { digest: sha256:789..., build: foo_processor-8f2ab }
       to:   { digest: sha256:abc..., build: foo_processor-91c3d }
-      via: buildSelector | buildRef | implicit | rollback
+      via: seed | buildSelector | buildRef | rollback
       decidedBy: kalfda/promotion-controller
       reason: "gates satisfied: test-foo, test-bar"
 ```
@@ -1680,12 +1711,14 @@ FunctionBuild; per-deployment overrides (resources, minScale) belong to
 FunctionDeployment; the Function CR stays override-free - every override
 re-opens the two-sources problem.
 
-Phase 1: the operator creates FunctionBuilds and maintains one implicit
+Phase 1: the operator creates FunctionBuilds and seeds one explicit
 FunctionDeployment per Function (latest successful build of the repo's
-observed default branch
-- the degenerate gate-less selector, recorded in the roll log);
-explicit FunctionDeployments, gate labels and user/CI-created candidate
-builds come in phase 2, without schema changes.
+observed default branch - the degenerate gate-less selector, recorded
+in the roll log as `via: seed`); additional user-created
+FunctionDeployments, gate labels and user/CI-created candidate builds
+come in phase 2, without schema changes - the seeded deployment is
+already a full citizen, so there is no implicit-to-explicit migration
+to survive.
 
 Serving and event delivery
 ==========================
@@ -2043,6 +2076,47 @@ Its home is the **FunctionDeployment** (see its spec above):
   with `permittedFunctions` defaulting to namespace-open, a
   `secret`-kind Credential adds no policy over the Secret it wraps.
 
+**Required configuration: the declared contract.** Config *values* live
+on the FunctionDeployment (above); a function's *config contract* - which
+keys must exist for the code to work - is coupled to the code and is
+declared where the code is. The declaration is minimal by design: a
+name, a required flag, and a description. No values, no defaults, no
+constraints exist in the schema at all - structurally, not just by
+policy - so the declaration can never re-open the staging-vs-prod /
+rotation rule that keeps values out of kalf.yaml. Three owners
+contribute, each in its own territory:
+
+* **kalf.yaml `config:`** - the function author's own declarations
+  (`TARGET_BUCKET`, feature flags, ...), reflected into Function status
+  with the other observed kalf.yaml fields;
+* **the runtime** - a well-known static file in the toolkit image
+  (`/opt/kalfda/required-config.yaml`), imported into the Runtime CR by
+  the importer like every other runtime fact (registry fetch, never
+  execution);
+* **extensions** - a `requiredConfig:` section in the fragment, imported
+  into the Extension CR alongside compatibility and eventtype facts,
+  riding the existing fragment-schema skew machinery.
+
+The operator merges the three at reconcile time - names are unioned and
+deduplicated, never conflicting (a key declared by both the user and an
+extension is redundant, not a collision) - and reflects the *effective
+config contract* into Function status, so it is available before any
+build exists. Description precedence is documentation-only: the user's
+description wins when present (the function author knows what their
+code does with the value); otherwise any contributing source's,
+tie-broken by kalf.yaml's extension order, then the runtime. Nothing
+operational consumes descriptions - they feed `kalf run` skeletons and
+console forms only, so even a "wrong" merge pick changes no behavior.
+
+Validation: a FunctionDeployment missing a required key (no
+`config.env` value, `secretKeyRef`, or `envFrom` source for it) surfaces
+a `ConfigurationInvalid` condition on the deployment and blocks the
+*roll* - never the running workload - the same rule as
+`CredentialInvalid`. The check is a floor, not a type system: it
+verifies that a declared key has *some* source, nothing about the
+value's semantics. `kalf run` consumes the same merged contract for its
+`.env` skeleton and missing-key warnings (see "Local execution").
+
 **Why the Credential CR is reused for data access (not just Triggers).**
 The CR's essence is not "trigger source permission" but *admin-managed
 identity plus a permission envelope* - the Trigger is simply its first
@@ -2121,9 +2195,11 @@ current runtime inputs is failing - see "Bad inputs" above),
 `TestFailing` (the build's unit tests are failing - see "Testing"
 above; same source revision plus new input digests plus newly failing
 tests points at a poisoned input),
-`ConfigurationInvalid` (kalf.yaml names a runtime/extension/eventtype
-that is missing or incompatible - see "Missing or invalid
-runtime/extension configuration" above),
+`ConfigurationInvalid` (on the Function: kalf.yaml names a
+runtime/extension/eventtype that is missing or incompatible - see
+"Missing or invalid runtime/extension configuration" above; on the
+FunctionDeployment: a required config key has no source - see
+"Required configuration"),
 `SourceUnauthorized` (credential
 does not permit the source), `GateRevoked` (a gate label was removed
 from the currently-deployed build - see the buildSelector semantics
