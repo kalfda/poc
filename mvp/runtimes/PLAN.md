@@ -1,11 +1,11 @@
-# runtimes — the vendor-go and quarkus-maven toolkits
+# runtimes — the go and quarkus-maven toolkits
 
 Promote the materialization-poc runtimes to the MVP contract: real
 entry points, real labels, real images.
 
 ## Scope
 
-Per runtime (both `vendor-go` and `quarkus-maven`):
+Per runtime (both `go` and `quarkus-maven`):
 
 1. **Entry-point contract hardening** (the toolkit contract is the
    runtime's entire public surface):
@@ -63,7 +63,7 @@ more languages, stream *families* beyond one stream per runtime
 - Materialize twice: byte-identical trees; delete a generated file,
   re-materialize: pruned/restored per manifest; add a stray file
   under a generated path: untouched
-- Two functions on vendor-go with different extension sets build
+- Two functions on go with different extension sets build
   with different generated dependency manifests
 - Composing an extension with a conflicting dependency version:
   hard error naming the coordinate

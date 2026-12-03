@@ -10,7 +10,7 @@ slice that makes them real.
 The demo this MVP must produce, end to end:
 
 ```
-kalf create --runtime vendor-go --extension aws \
+kalf create --runtime go --extension aws \
     --eventtype com.amazonaws.s3.ObjectCreated foo_processor
     -> push to provisioned repo
     -> BuildSource CR
@@ -26,7 +26,7 @@ Everything not on this path is cut or deferred (see "Deferred").
 
 ## Tier 1 — build plane (the core bet)
 
-### Toolkits: `vendor-go` + `quarkus-maven` runtimes
+### Toolkits: `go` + `quarkus-maven` runtimes
 Promote from materialization-poc/ and harden:
 
 * `/bin/create` — user-owned files only, once-only semantics
@@ -75,7 +75,7 @@ importer.
   (rebuild rule, rollback, provenance) and independent of import
 * **Still decide before CRD freeze**: the stream name mangling. The
   plan's `-{digit}` reserved-suffix rule is fragile (a family named
-  `vendor-go-2` retroactively collides with `vendor-go:2.1`); the
+  `go-2` retroactively collides with `go:2.1`); the
   mangling is unchangeable after the first CRD ships.
 
 ### BuildSource / Build CRDs + build operator

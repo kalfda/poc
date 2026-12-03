@@ -1,9 +1,25 @@
 # api — CRDs, label-import script, digest resolver
 
-The contract layer everything else builds against. Schema freeze is
-the long pole of the MVP: get this right first.
+## Status: prototype implemented
 
-## Scope
+* `crds/build.kalfda.org.yaml`, `crds/kalfda.org.yaml` — all 8 CRDs,
+  validated with `kubectl apply --dry-run=client`
+* `import/` — the `kalfda-import` tool (Go, no deps): reads OCI labels
+  via `podman image inspect` (skopeo fallback for remote refs, or
+  `--labels-file` offline), validates against the label schema, emits
+  Runtime/Extension CR YAML, `--apply` pipes to `oc apply -f -`.
+  Unit tests + `run-demo.sh` (builds labeled demo images with podman,
+  imports them, prints the CRs; `--apply` targets a cluster)
+* Digest resolver: NOT yet built — folds into build-operator (see
+  ../build-operator/), which will pin digests at PipelineRun-creation
+  time anyway; the CR `status` shape is ready for it
+* Not yet enforced: `default: true` uniqueness per family (needs a
+  cluster-side check — the script validates label shape only)
+
+The label schema is documented by `import/labels/labels.go` and
+exercised by `import/run-demo.sh`.
+
+## Scope (original plan)
 
 1. **CRD schemas** (`build.kalfda.org` + `kalfda.org` groups):
    - `Runtime` (build.kalfda.org): streams, named inputs, build
@@ -38,8 +54,8 @@ the long pole of the MVP: get this right first.
    poll backstop (15 min default). Digest-pinned spec refs pass
    through untouched.
 5. **Stream name mangling decision** — must be final before schema
-   freeze. The plan's `:`/`.`→`-` mapping has the `vendor-go-2` family
-   vs `vendor-go:2-1` collision; either accept the reserved-suffix
+   freeze. The plan's `:`/`.`→`-` mapping has the `go-2` family
+   vs `go:2-1` collision; either accept the reserved-suffix
    rule with script-side rejection, or pick a collision-free mangling
    (e.g. doubled separator `--`). Unchangeable later.
 
@@ -59,7 +75,7 @@ deletion semantics beyond "no finalizers" (per plan).
 ## Done criteria
 
 - CRDs apply cleanly to an OpenShift cluster; RBAC for all consumers
-- Script imports the PoC's vendor-go/quarkus-maven toolkits and aws/acme
+- Script imports the PoC's go/quarkus-maven toolkits and aws/acme
   extensions, round-tripping the PoC's runtime.yaml/extension.yaml
   facts into CRs
 - Resolver flips a tag; `status.resolvedImages` updates within one

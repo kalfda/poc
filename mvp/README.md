@@ -38,7 +38,7 @@ against the PoC immediately.
 ## Walking skeleton (the demo `demo/` must produce)
 
 ```
-kalf create --runtime vendor-go --extension aws \
+kalf create --runtime go --extension aws \
     --eventtype com.amazonaws.s3.ObjectCreated foo_processor
   -> push to provisioned repo
   -> BuildSource CR

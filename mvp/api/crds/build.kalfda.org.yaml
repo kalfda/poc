@@ -1,0 +1,246 @@
+# build.kalfda.org API group — Runtime, Extension (cluster-scoped),
+# BuildSource, Build (namespaced). Prototype schemas: deliberately
+# permissive (preserve-unknown-fields on status), the essential spec
+# fields typed.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: runtimes.build.kalfda.org
+spec:
+  group: build.kalfda.org
+  scope: Cluster
+  names:
+    plural: runtimes
+    singular: runtime
+    kind: Runtime
+    shortNames: [rt]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Language
+          type: string
+          jsonPath: .spec.language
+        - name: Stream
+          type: string
+          jsonPath: .spec.stream
+        - name: Default
+          type: boolean
+          jsonPath: .spec.default
+        - name: Toolkit
+          type: string
+          jsonPath: .status.resolvedImages.toolkit
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                stream:
+                  type: string
+                default:
+                  type: boolean
+                language:
+                  type: string
+                inputs:
+                  type: array
+                  items:
+                    type: object
+                    required: [name, ref]
+                    properties:
+                      name: { type: string }
+                      # tag refs float (resolver pins); digest refs pass through
+                      ref: { type: string }
+                build:
+                  type: object
+                  properties:
+                    containerfile: { type: string }
+                eventTypes:
+                  type: array
+                  items: { type: string }
+                interfaces:
+                  type: array
+                  items: { type: string }
+                modes:
+                  type: array
+                  items:
+                    type: object
+                    required: [name]
+                    properties:
+                      name: { type: string }
+                      native: { type: string }   # suite version when native
+                kalfYamlSchemaVersions:
+                  type: array
+                  items: { type: string }
+                fragmentSchemaVersion: { type: string }
+                requiredConfig:
+                  type: array
+                  items:
+                    type: object
+                    required: [name]
+                    properties:
+                      name: { type: string }
+                      required: { type: boolean }
+                      description: { type: string }
+                rebuildPolicy: { type: string }  # admin-owned exception
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: extensions.build.kalfda.org
+spec:
+  group: build.kalfda.org
+  scope: Cluster
+  names:
+    plural: extensions
+    singular: extension
+    kind: Extension
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Stream
+          type: string
+          jsonPath: .spec.stream
+        - name: Default
+          type: boolean
+          jsonPath: .spec.default
+        - name: Runtimes
+          type: string
+          jsonPath: .spec.runtimes
+        - name: Eventtypes
+          type: string
+          jsonPath: .spec.eventtypes
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [image]
+              properties:
+                stream:
+                  type: string
+                default:
+                  type: boolean
+                image: { type: string }
+                runtimes:
+                  type: array
+                  items: { type: string }   # reference syntax: bare family or name:stream
+                eventtypes:
+                  type: array
+                  items: { type: string }
+                fragmentSchemaVersion: { type: string }
+                requiredConfig:
+                  type: array
+                  items:
+                    type: object
+                    required: [name]
+                    properties:
+                      name: { type: string }
+                      required: { type: boolean }
+                      description: { type: string }
+                rebuildPolicy: { type: string }
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: buildsources.build.kalfda.org
+spec:
+  group: build.kalfda.org
+  scope: Namespaced
+  names:
+    plural: buildsources
+    singular: buildsource
+    kind: BuildSource
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Runtime
+          type: string
+          jsonPath: .status.kalf.runtime
+        - name: Revision
+          type: string
+          jsonPath: .status.sourceRevision.sha
+        - name: Conditions
+          type: string
+          jsonPath: .status.conditions[*].type
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                repository:
+                  type: object
+                  properties:
+                    repositoryClaimRef:
+                      type: object
+                      properties:
+                        name: { type: string }
+                    url: { type: string }
+                    branch: { type: string }   # identity branch; unset = observed default
+                    authSecretRef:
+                      type: object
+                      properties:
+                        name: { type: string }
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: builds.build.kalfda.org
+spec:
+  group: build.kalfda.org
+  scope: Namespaced
+  names:
+    plural: builds
+    singular: build
+    kind: Build
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Source
+          type: string
+          jsonPath: .spec.sourceRef
+        - name: State
+          type: string
+          jsonPath: .status.state
+        - name: Image
+          type: string
+          jsonPath: .status.image
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                sourceRef: { type: string }
+                source:
+                  type: object
+                  properties:
+                    ref: { type: string }    # branch / tag; resolved at build time
+                inputOverrides:              # candidate-build pinning (bridge only)
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                image: { type: string }      # imported-build flavor
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true

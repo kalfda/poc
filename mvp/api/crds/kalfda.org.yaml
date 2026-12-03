@@ -1,0 +1,199 @@
+# kalfda.org API group — Function, Trigger, Credential (namespaced),
+# InvocationMode (cluster-scoped). Prototype schemas.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: functions.kalfda.org
+spec:
+  group: kalfda.org
+  scope: Namespaced
+  names:
+    plural: functions
+    singular: function
+    kind: Function
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Source
+          type: string
+          jsonPath: .spec.sourceRef
+        - name: Build
+          type: string
+          jsonPath: .status.build.name
+        - name: MinScale
+          type: integer
+          jsonPath: .spec.minScale
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                sourceRef: { type: string }
+                buildRef: { type: string }
+                buildSelector:
+                  type: object
+                  properties:
+                    requiresLabels:
+                      type: array
+                      items: { type: string }
+                minScale: { type: integer }
+                config:
+                  type: object
+                  properties:
+                    env:
+                      type: array
+                      items:
+                        type: object
+                        required: [name]
+                        properties:
+                          name: { type: string }
+                          value: { type: string }
+                          valueFrom:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                    envFrom:
+                      type: array
+                      items:
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                credentials:
+                  type: array
+                  items:
+                    type: object
+                    required: [name]
+                    properties:
+                      name: { type: string }
+                      credentialRef:
+                        type: object
+                        properties:
+                          name: { type: string }
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: triggers.kalfda.org
+spec:
+  group: kalfda.org
+  scope: Namespaced
+  names:
+    plural: triggers
+    singular: trigger
+    kind: Trigger
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Function
+          type: string
+          jsonPath: .spec.functionRef
+        - name: Mode
+          type: string
+          jsonPath: .spec.invocationMode
+        - name: Source
+          type: string
+          jsonPath: .spec.source.ref
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [functionRef, invocationMode]
+              properties:
+                functionRef: { type: string }
+                invocationMode: { type: string }
+                source:
+                  type: object
+                  properties:
+                    ref: { type: string }
+                    path: { type: string }
+                credentialRef:
+                  type: object
+                  properties:
+                    name: { type: string }
+                delivery:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: invocationmodes.kalfda.org
+spec:
+  group: kalfda.org
+  scope: Cluster
+  names:
+    plural: invocationmodes
+    singular: invocationmode
+    kind: InvocationMode
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [family]
+              properties:
+                family: { type: string }          # http | queue | ...
+                adapter: { type: string }          # fallback adapter image
+                kedaScaler: { type: string }
+                delivery:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                credentialKinds:
+                  type: array
+                  items: { type: string }
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: credentials.kalfda.org
+spec:
+  group: kalfda.org
+  scope: Namespaced
+  names:
+    plural: credentials
+    singular: credential
+    kind: Credential
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              required: [kind]
+              properties:
+                kind: { type: string }            # aws-irsa, sasl-plain, ...
+                roleArn: { type: string }          # aws-irsa
+                secretRef: { type: string }        # secret-based kinds
+                permittedSources:
+                  type: array
+                  items: { type: string }
+                permittedFunctions:
+                  type: array
+                  items: { type: string }
+            status:
+              type: object
+              x-kubernetes-preserve-unknown-fields: true

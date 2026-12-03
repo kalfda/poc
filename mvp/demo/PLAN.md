@@ -10,9 +10,9 @@ The MVP's definition of done, as an executable, repeatable demo
 
    ```
    prerequisites:  Tekton (Pipelines operator), CMA/KEDA operator,
-                   label-import script applied (vendor-go,
+                   label-import script applied (go,
                    quarkus-maven, aws, acme CRs present)
-   1. kalf create --runtime vendor-go --extension aws \
+   1. kalf create --runtime go --extension aws \
         --eventtype com.amazonaws.s3.ObjectCreated foo_processor
    2. RepositoryClaim + BuildSource applied; repo seeded via push
    3. watch: BuildSource conditions -> Build Succeeded (tests ran)
