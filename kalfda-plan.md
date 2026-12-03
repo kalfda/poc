@@ -1175,6 +1175,47 @@ into Function.status (observed runtime, observed extensions, interface,
 eventtypes, source revision) -
 Flux-style, single source of truth.
 
+**Monorepos (multiple functions per repository).** Deliberately out of
+scope for MVP - one function, one repository - but worth pinning down,
+because the CR shape already half-allows it (two Functions may reference
+the same RepositoryClaim; nothing in the schema prevents it). What is
+missing is path scoping and change detection, and the naive version of
+each is a trap: with N functions tracking a monorepo branch and every
+push rebuilding all of them, an *unchanged* function gets a new
+FunctionBuild and - since builds are not byte-reproducible - a new image
+digest, which a `buildSelector` deployment rolls to. Unnecessary
+rebuilds are not just cost; they are unprompted production rolls.
+
+The extension path, when monorepo support is demanded:
+
+* the Function spec gains a `repository.path` (the function's root
+  within the repo), and kalf.yaml gains an opt-in `sourcePaths:` list -
+  the function's source footprint (its root plus shared libs it
+  imports). Push handling becomes Flux-style path filtering: rebuild a
+  function only if the observed-to-new diff touches its footprint. The
+  default must stay conservative (no `sourcePaths` declared: any push
+  rebuilds, as today) - defaulting to the function root alone would
+  silently miss shared-library changes.
+* the `src`-stage contract generalizes one notch: build context = the
+  repo root, `COPY . /src/` unchanged, `/bin/materialize /src/<path>`, generated
+  files staying under the function root; `kalf materialize` exports
+  only the function subtree.
+* what deliberately does *not* change: **FunctionBuild stays
+  per-function.** The tempting "build them all in one pipeline"
+  optimization is the wrong shape at the record level - the build record
+  is the unit of provenance, promotion and gating (`buildRef` pins one
+  digest, gate labels certify one build, input-digest fan-out targets
+  functions individually), and one shared record would couple failure
+  domains (one function's failing gate blocking the others' rolls). The
+  real savings it promises - one clone, warm caches - are mostly already
+  captured by the shared Tekton cache workspaces, and "compile the shared
+  library once" contradicts the model (each function materializes its
+  own tree and ships its own image). If batching ever matters at fleet
+  scale, the Function -> PipelineRun seam allows it as an implementation
+  detail - one PipelineRun with per-function tasks, each still recording
+  its own FunctionBuild and pushing its own immutable tag - a scheduling
+  optimization, not a schema change.
+
 **`FunctionRequest`** - a one-shot, declarative "create this function for
 me" request, for flows that have no local checkout (a console plugin's
 "create function" button, or `kalf create --remote`):
