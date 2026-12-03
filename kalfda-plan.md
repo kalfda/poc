@@ -617,7 +617,8 @@ operational state that must not live in a registry:
 * the admin's override point for the input graph (pin just the poisoned
   base image) and the admission gate for which runtimes/extensions may
   execute code inside function builds on this cluster (which repositories
-  the importer watches is policy).
+  the importer watches is policy - see "Runtime trust: what executes
+  inside builds").
 
 The import direction is one-way: labels -> CR. Edits an admin makes on
 the CR that the labels would overwrite (input overrides, digest pins)
@@ -1208,6 +1209,65 @@ supported OpenShift Serverless operator and its activator plays the same
 cold-start buffering role as the HTTP add-on's interceptor, so the
 difference is less "extra components" than "extra object model" - it
 remains a possible future swap behind the Trigger->workload seam).
+
+Runtime trust: what executes inside builds
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Stated plainly: a runtime's toolkit image - its `/bin/*` entry points
+and its build Containerfile - is code that executes inside *every
+function build* of that runtime, and its final stage defines what runs
+in *every serving namespace* of its functions. Installing a runtime is
+therefore a bigger trust grant than it looks: closer to installing an
+operator than to adding a base image. (The local counterpart of this
+admission is already handled - see create/export safety above, whose
+honest limit was stated there too.) The threat model, and what the
+platform does about each part:
+
+* **What a malicious runtime can reach.** The full function source tree
+  (code exfiltration), the network during builds (egress), and the
+  shared dependency caches - the nastiest channel: poisoning a cache
+  artifact (a module, a jar) persists *across functions and builds*, a
+  one-time write that later builds consume as if trustworthy. And
+  indirectly, the running workloads: the final stage is runtime-authored,
+  so the produced function image can do anything the function's
+  serviceaccount permits.
+* **What it cannot reach, by construction (already true - just worth
+  stating).** The registry push secret is held by the buildah task and
+  never passed into build `RUN` steps. Extensions are data - they never
+  execute, whatever their content. At serving time the Credential model
+  scopes the blast radius: a poisoned function image runs with exactly
+  what *its own* function was granted (one IRSA role, the namespace's
+  secrets), never the platform's or other functions' credentials.
+* **The primary boundary is admission, not sandboxing.** A runtime
+  cannot be sandboxed away from the sources it must read, so trust is
+  granted once, at install: which runtime/extension repositories the
+  importer watches is cluster policy (see "Installing runtimes and
+  extensions"), with signed images verified at import. "Which runtimes
+  may execute code inside function builds" is an admin decision with an
+  admin-shaped operation - the same shape as installing operators.
+* **Per-runtime build isolation (phase 1, because it is nearly free).**
+  Each runtime's PipelineRuns run under a per-runtime Tekton service
+  account, and dependency caches are per-runtime PVCs. The cache split
+  costs nothing in hit rate - caches do not overlap across runtimes
+  anyway (a Go module cache is useless to a Maven build) - while closing
+  the cross-function persistence channel: a poisoned cache can only
+  ever be consumed by builds of the *same* runtime, which already had
+  the runtime's trust. The per-runtime service account scopes a
+  compromised runtime's build-time reach to its own policies.
+* **Egress policy on build pods.** NetworkPolicy limiting build egress
+  to the push registry and the configured dependency mirrors. The
+  honest limit: a runtime can still encode data in dependency-fetch
+  requests (which mirror, which module name, how often), so this raises
+  the cost of exfiltration rather than eliminating it.
+* **Forensics already exist.** Every FunctionBuild records the exact
+  input digests it used, so "which functions ran the poisoned runtime,
+  and when" is the same digest-indexed lookup the rebuild fan-out uses -
+  no new mechanism, just a new consumer of the provenance records.
+
+Deliberately not built: sandboxing runtimes away from function sources
+(they must read them to build), and trusting runtime self-descriptions
+over cluster policy (the image labels describe; the importer and its
+admission configuration decide).
 
 Function lifecycle: Function, FunctionBuild, FunctionDeployment
 ==============================================================
