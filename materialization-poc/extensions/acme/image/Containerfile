@@ -9,4 +9,10 @@
 # materialization merges into the generated root go.mod).
 FROM scratch
 
+# OCI labels: the authoritative, machine-readable self-description of this
+# extension; on the cluster the importer controller turns them into the
+# Extension CR (the PoC's hand-written extension.yaml stands in for it).
+LABEL org.kalfda.extension.name="acme" \
+      org.kalfda.extension.runtimes="vendor-go"
+
 COPY lib/ /opt/kalfda/

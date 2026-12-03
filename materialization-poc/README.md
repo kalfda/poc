@@ -91,7 +91,9 @@ and Containerfiles — no operator, no CRDs, no cluster.
      / `pom.xml`.
    - `/bin/build` — compiles the materialized tree (`bin/function` /
      `target/quarkus-app`).
-   - `/bin/meta` — the runtime image's self-description (name).
+
+   (No `/bin/meta`: the toolkit's self-description lives in the image's
+   OCI labels — read via `podman inspect`, never by executing the image.)
 
 3. **A function repo contains only user code**
    (`functions/hello-processor/`, `functions/acme-processor/`):
@@ -153,8 +155,8 @@ cluster — the operator's build-time validation):
 ## Notes
 
 - The Go runtime's materialization logic is a small Go program
-  (`runtimes/vendor-go/runtime-main/`) compiled into `/bin/materialize`,
-  `/bin/create` and `/bin/meta` (mode selected via argv[0]); the
+  (`runtimes/vendor-go/runtime-main/`) compiled into `/bin/materialize`
+  and `/bin/create` (mode selected via argv[0]); the
   Quarkus runtime uses a bash dispatcher
   (`runtimes/quarkus-maven/bin/runtime.sh`) with the same entry-point
   names.
@@ -164,6 +166,13 @@ cluster — the operator's build-time validation):
 - `.kalfda/` (everything under it: `runtime-lib/`, `managed/`) plus the
   generated root files (`go.mod`, `main.go`, `pom.xml`, ...) are runtime-
   owned, gitignored, and regenerated from scratch on every build.
+- The toolkit and extension images carry **OCI labels**
+  (`org.kalfda.runtime.*` / `org.kalfda.extension.*`) - the authoritative,
+  machine-readable self-descriptions, readable via `podman inspect`
+  without executing anything. On the cluster, the importer controller
+  would turn these into the Runtime/Extension CRs (see kalfda-plan.md,
+  "Installing runtimes and extensions"); the PoC's hand-written
+  `runtime.yaml` / `extension.yaml` stand in for those imported CRs.
 - The PoC's kalf.yaml uses a flat `key: value` format with a
   comma-separated `extensions:` list; the real kalf.yaml (see
   kalfda-plan.md) is a versioned document with a proper ordered list —

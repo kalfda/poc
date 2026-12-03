@@ -8,7 +8,6 @@
 //                   Containerfile's "src" target (see kalf materialize),
 //                   so functions composing extensions behave identically
 //                   everywhere.
-//   /bin/meta     - print the runtime's self-description (name)
 //
 // All are compiled from this source; the mode is selected via argv[0]
 // (or an explicit "create" first argument).
@@ -91,21 +90,15 @@ func render(tpl string, values map[string]string) string {
 	return out
 }
 
-// runtimeMeta is the runtime image's self-description (what a Runtime CR
-// would carry): its own name and the final base image the function is
-// assembled into. This is runtime-managed state - functions never record it.
-type runtimeMeta struct {
-	name      string
-	baseImage string
-}
-
-func readRuntimeMeta() runtimeMeta {
+// runtimeName is the runtime image's name, read from its self-description
+// file (what the imported Runtime CR / image labels would carry). This is
+// runtime-managed state - functions never record it.
+func readRuntimeName() string {
 	data, err := os.ReadFile(filepath.Join(runtimeDir, "runtime.yaml"))
 	if err != nil {
-		return runtimeMeta{name: "unknown-runtime"}
+		return "unknown-runtime"
 	}
-	m := parseSimpleYaml(string(data))
-	return runtimeMeta{name: m["name"], baseImage: m["baseImage"]}
+	return parseSimpleYaml(string(data))["name"]
 }
 
 // doMaterialize generates all boilerplate for an existing function tree.
@@ -195,13 +188,13 @@ func doMaterialize(src string) error {
 // is the function's choice, not the runtime's - extensions are composed
 // per-function via kalf.yaml.
 func doCreate(dir, eventtype string, extensions []string) error {
-	meta := readRuntimeMeta()
+	meta := readRuntimeName()
 
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	kalfYaml := fmt.Sprintf("runtime: %s\neventtype: %s\n",
-		meta.name, eventtype)
+		meta, eventtype)
 	if len(extensions) > 0 {
 		kalfYaml += fmt.Sprintf("extensions: %s\n", strings.Join(extensions, ","))
 	}
@@ -209,7 +202,7 @@ func doCreate(dir, eventtype string, extensions []string) error {
 	if err != nil {
 		return err
 	}
-	handler := render(string(handlerTpl), map[string]string{"KALFDA_EVENTTYPE": eventtype, "KALFDA_RUNTIME": meta.name})
+	handler := render(string(handlerTpl), map[string]string{"KALFDA_EVENTTYPE": eventtype, "KALFDA_RUNTIME": meta})
 
 	for name, content := range map[string]string{
 		"kalf.yaml":  kalfYaml,
@@ -224,7 +217,7 @@ func doCreate(dir, eventtype string, extensions []string) error {
 		}
 	}
 
-	fmt.Printf("Created function in %s (runtime=%s eventtype=%s extensions=%v)\n", dir, meta.name, eventtype, extensions)
+	fmt.Printf("Created function in %s (runtime=%s eventtype=%s extensions=%v)\n", dir, meta, eventtype, extensions)
 	fmt.Println("Only user-owned (git-committable) files were written; the tree")
 	fmt.Println("is always materialized later: 'kalf materialize' locally, or the Containerfile")
 	fmt.Println("src stage in a build")
@@ -237,16 +230,11 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "create" {
 		base = "create"
 	}
-	switch base {
-	case "create", "meta":
-		mode = base
+	if base == "create" {
+		mode = "create"
 	}
 
 	switch mode {
-	case "meta":
-		// Runtime self-description for tooling (kalf build etc.).
-		meta := readRuntimeMeta()
-		fmt.Printf("name: %s\nbaseImage: %s\n", meta.name, meta.baseImage)
 	case "create":
 		args := os.Args[1:]
 		if len(args) > 0 && args[0] == "create" {

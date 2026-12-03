@@ -8,4 +8,10 @@
 # /src/.kalfda/managed/<order>-<name>/ of the function tree.
 FROM scratch
 
+# OCI labels: the authoritative, machine-readable self-description of this
+# extension; on the cluster the importer controller turns them into the
+# Extension CR (the PoC's hand-written extension.yaml stands in for it).
+LABEL org.kalfda.extension.name="aws" \
+      org.kalfda.extension.runtimes="quarkus-maven"
+
 COPY fragment.yaml /opt/kalfda/fragment.yaml

@@ -9,8 +9,16 @@
 #                    produces $1/bin/function
 FROM registry.access.redhat.com/hi/go:latest
 
+# OCI labels: the authoritative, machine-readable self-description of this
+# runtime (read via registry manifest / podman inspect - never by executing
+# the image). On the cluster, the importer controller turns these into the
+# Runtime CR; the PoC's hand-written runtime.yaml stands in for that
+# imported CR.
+LABEL org.kalfda.runtime.name="vendor-go" \
+      org.kalfda.runtime.language="go"
+
 COPY runtime-main/ /build/runtime-main/
 WORKDIR /build/runtime-main
-RUN go build -o /bin/materialize . && cp /bin/materialize /bin/create && cp /bin/materialize /bin/meta
+RUN go build -o /bin/materialize . && cp /bin/materialize /bin/create
 COPY build.sh /bin/build
 COPY files/ /opt/kalfda/runtime/

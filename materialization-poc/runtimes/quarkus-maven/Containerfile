@@ -12,7 +12,6 @@
 #                   merge logic lives HERE (in the base runtime), not in
 #                   the extensions - extensions are data, runtimes are code.
 #   /bin/build    - mvn package the materialized tree
-#   /bin/meta     - self-description
 #
 # bin/runtime.sh dispatches on argv[0]; it is copied to each entry point
 # name (exec bit preserved by COPY).
@@ -23,9 +22,16 @@ FROM registry.access.redhat.com/ubi9/openjdk-21:latest
 # set by the build Containerfile's final stage)
 USER 0
 
+# OCI labels: the authoritative, machine-readable self-description of this
+# runtime (read via registry manifest / podman inspect - never by executing
+# the image). On the cluster, the importer controller turns these into the
+# Runtime CR; the PoC's hand-written runtime.yaml stands in for that
+# imported CR.
+LABEL org.kalfda.runtime.name="quarkus-maven" \
+      org.kalfda.runtime.language="java"
+
 COPY bin/runtime.sh /usr/local/bin/kalfda-runtime.sh
 COPY bin/runtime.sh /bin/create
 COPY bin/runtime.sh /bin/materialize
 COPY bin/runtime.sh /bin/build
-COPY bin/runtime.sh /bin/meta
 COPY files/ /opt/kalfda/runtime/

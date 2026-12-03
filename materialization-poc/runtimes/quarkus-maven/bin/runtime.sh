@@ -20,10 +20,6 @@ render_file() {
     printf '%s\n' "$out"
 }
 
-do_meta() {
-    echo "name: $(yaml_get "$RUNTIME_DIR/runtime.yaml" name)"
-}
-
 do_create() {
     local eventtype="http" dir="" ext
     local -a extensions=()
@@ -175,8 +171,7 @@ MODE="$(basename "$0")"
 [ "${1:-}" = "create" ] && MODE=create   # explicit-mode invocation, like the Go runtime
 
 case "$MODE" in
-    meta)     do_meta ;;
-    create)   [ "${1:-}" = "create" ] && shift   # only drop a literal 'create' arg
+    create)     [ "${1:-}" = "create" ] && shift   # only drop a literal 'create' arg
              do_create "$@" ;;
     materialize) do_materialize "${1:-/src}" ;;
     build)    do_build "${1:-/src}" ;;

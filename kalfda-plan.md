@@ -151,7 +151,9 @@ typically a dependency fragment and eventtype templates - and declares
 which runtimes it is compatible with and which eventtypes it offers
 (e.g. the `aws` extension carries the S3 eventtype templates and the AWS
 dependency fragments; the `acme` extension carries the acme eventtypes,
-libraries and perhaps APIs to internal acme services). Which extensions
+libraries and perhaps APIs to internal acme services) - the declaration
+itself coming from the extension image's OCI labels, imported into the
+CR. Which extensions
 a function uses is declared in kalf.yaml - the function, not the
 runtime, composes them (two functions on the same runtime can use
 different extension sets). There is deliberately no runtime-inheritance
@@ -170,6 +172,8 @@ delivery modes it implements *natively* - e.g. `sqs: native` vs
 version, see "Adapters" and "The mode conformance suite" below); plus
 the kalf.yaml and fragment schema versions it understands (see the
 authority rule).
+None of this is hand-maintained: the CR is an imported projection of the
+runtime image's OCI labels (see "Installing runtimes and extensions").
 A runtime can be great at parsing S3 events without implementing
 any SQS consumer glue - the adapter fills that gap.
 
@@ -292,7 +296,7 @@ needs no operator, no CRDs and no cluster, and the design below maps 1:1
 onto what the Runtime and FunctionBuild CRs would eventually carry.)
 
 A runtime's *toolkit image* is an image with a small contract: a set of
-well-known entry points (and self-describing metadata), built on top of a
+well-known entry points, built on top of a
 language toolchain image (e.g. `registry.access.redhat.com/hi/go:latest`):
 
 * `/bin/create`  - initialize a new function directory: writes the initial
@@ -325,11 +329,6 @@ language toolchain image (e.g. `registry.access.redhat.com/hi/go:latest`):
   materialization logic.
 * `/bin/build`   - expects a fully materialized source tree and produces a
   runnable artifact (e.g. `bin/function`).
-* `/bin/meta`    - prints the runtime's self-description (its name and
-  self-identifying metadata). The set of input images is *not* smuggled
-  through the image - it is declared declaratively in the Runtime CR
-  (see below), so tooling never has to run the image to learn runtime
-  facts.
 
 The important property: all input images (the toolkit image, the final
 base image, and the extension images a function composes) are
@@ -543,6 +542,47 @@ the `pom.xml` (Quarkus BOM + funqy + merged extension fragments),
 the final stage copies `target/quarkus-app/` into
 `ubi9/openjdk-21-runtime` with `java -jar quarkus-run.jar`.
 
+Installing runtimes and extensions: image labels + import
+----------------------------------------------------------
+
+The facts a Runtime or Extension CR carries (name, language, supported
+eventtypes/interfaces/triggers, fragment and kalf.yaml schema versions,
+compatibility lists, the runtime's named input images and build
+Containerfile) have exactly one authoritative home: **OCI image labels**
+on the toolkit/extension image. They travel with the artifact they
+describe - there is no second, hand-maintained copy to drift - and they
+are read with a plain registry manifest/config fetch (or `podman
+inspect`), never by executing the image.
+
+The CRs are then **imported projections of the images** - the same
+relationship an OpenShift ImageStream has to a registry tag (and where
+inputs are imported as ImageStreams, their tag-update events drive the
+importer). A small importer controller watches the configured
+registries/repositories, reads the labels, and creates/updates the
+Runtime and Extension CRs. Publishing a runtime therefore reduces to
+"push an image"; the CR follows automatically.
+
+What the CR adds on top of the labels - the reason it stays the
+cluster-side anchor rather than becoming a mere cache - is exactly the
+operational state that must not live in a registry:
+
+* `status.resolvedImages` - the tag-to-digest resolution record that the
+  rebuild rule, build reproducibility and FunctionBuild provenance anchor
+  on;
+* the last-N input history ("the last good digest is a lookup"),
+  `rebuildPolicy: paused`, and digest pinning as the rollback mechanism
+  (one `oc patch` heals the fleet; retagging a shared registry stream is
+  neither scoped to kalfda nor always possible);
+* the admin's override point for the input graph (pin just the poisoned
+  base image) and the admission gate for which runtimes/extensions may
+  execute code inside function builds on this cluster (which repositories
+  the importer watches is policy).
+
+The import direction is one-way: labels -> CR. Edits an admin makes on
+the CR that the labels would overwrite (input overrides, digest pins)
+are marked and preserved by the importer; a runtime owner changes facts
+by shipping a new image, not by editing the cluster.
+
 Local development: the `src` target
 ----------------------------------
 
@@ -702,7 +742,8 @@ The rebuild condition is fully declarative and needs no event plumbing
 (events/webhooks are only an optimization to trigger reconciliation
 sooner):
 
-* A small runtime-input resolver controller periodically (or on ImageStream
+* The resolver/importer controller (see "Installing runtimes and
+  extensions") periodically (or on ImageStream
   tag updates, when inputs are imported as ImageStreams) resolves each
   Runtime's and each Extension's image inputs and records the digests in
   the respective CR status:
@@ -806,9 +847,10 @@ fallback).
   new inputs yet. The Function honestly stays `BuildOutdated` - this
   fights the platform's grain and is a bridge, not a policy.
 * **Proactive guidance for runtime and extension owners: ship versions
-  as new Runtime/Extension CRs (or new tags), never mutate a shared
+  as new images and new stream tags, never mutate a shared
   runtime's or extension's inputs in place.**
-  `vendor-go:2.1` stays frozen; a patched runtime is a new version, and
+  `vendor-go:2.1` stays frozen; a patched runtime is a new image, imported
+  as a new version, and
   functions migrate via kalf.yaml at their own pace - the digest rule
   already isolates them, and rollback becomes a GitOps-level revert of
   the Runtime CR change. Pinning is the reactive path; this is the
