@@ -1133,11 +1133,30 @@ Build/foo_processor-8f2ab status:
   pipelineRun: foo_processor-8f2ab
 ```
 
-* Reconcile rule: **rebuild iff the resolved input digests of the
-  function's runtime *or of any of its kalf.yaml-declared extensions*
-  differ from the inputs of the BuildSource's latest successful build on
-  that source revision**
-  (or the source revision changed). This is the CVE/mass-rebuild story:
+* Reconcile rule: **rebuild iff no Build attempt exists for the exact
+  pair *(source revision, resolved input digests)*** - the comparison is
+  against the *set* of prior attempts (an immutable-Build lookup by
+  source and SHA), not just the newest one, and "attempt" covers both
+  outcomes:
+  - a **successful** build for exactly the pair exists -> nothing to
+    do: the desired artifact already exists (the selector can roll to
+    it), and re-running its PipelineRun could only produce a new digest
+    for the same recipe. This is what makes input flip-flops and,
+    crucially, digest-pinning rollbacks (see "Bad inputs" below)
+    genuinely free - reverting an input to its last good digest makes
+    every function whose successful build used that digest instantly
+    current, zero rebuilds;
+  - only a **failed** build for the pair exists -> the attempt has had
+    its chance and is not retried while nothing changes (no backoff
+    machinery, no retry budget - the full statement lives in the
+    coalescing rule in "Build triggers" below);
+  - no attempt at all -> create a Build.
+  Note the resulting condition pair is honest, not
+  contradictory: `BuildOutdated` (the *running* build - the latest
+  successful one - has stale inputs) and `BuildFailing` (the rebuild
+  against current inputs was attempted and failed) can both be set on
+  the same source at once. This is
+  the CVE/mass-rebuild story:
   when any single input image is updated (e.g. the `aws` extension team
   ships a patched dependency set, or a new OpenJDK base), every BuildSource
   built with it is automatically identified
@@ -1179,11 +1198,17 @@ oc patch runtime vendor-java-2-0 --type merge -p '{"spec":{"inputs":[{"name":"ba
 
   Every function whose latest successful build used exactly that digest
   is instantly *current* - zero rebuilds, deployment untouched,
-  `BuildOutdated` clears. BuildSources that already rebuilt on the bad digest
-  get rebuilt *back* (correct, but a second mass rebuild - the same
-  pacing/batching applies). No special "rollback mode" exists anywhere:
-  the reconcile rule is declarative, so reverting is just setting the
-  desired state back.
+  `BuildOutdated` clears - *provided that successful build is still
+  retained* (it is, within the last-N / grace-window retention policy -
+  see "Registry garbage collection"). BuildSources that already rebuilt
+  on the bad digest also need no rebuild-back while their earlier good
+  build survives retention: the existence check is against the set of
+  attempts, so returning to the old digests finds the old success and
+  stops there; only if the good build has been reclaimed does the
+  revert become a genuine rebuild (with a *new* digest - the
+  rebuild-as-rollback caveat below). No special "rollback mode" exists
+  anywhere: the reconcile rule is declarative, so reverting is just
+  setting the desired state back.
 * **Input history is recorded.** The resolver keeps the last N resolved
   input sets in the Runtime / Extension CR status, so "the last good
 digest" is a lookup, not archaeology (the Build provenance is the
@@ -1311,15 +1336,31 @@ unaffected: two Functions of one BuildSource with different
 `buildRef`s plus a traffic split.)
 
 **Coalescing (rapid push loops).** The operator tracks, per
-BuildSource, the desired revision - the latest pushed SHA of its
-identity branch. Reconcile rule:
+BuildSource, the desired state - the pair *(latest pushed SHA of its
+identity branch, currently resolved input digests)*. Reconcile rule:
 
-* if the newest build for the source is already exactly that SHA (any
-  state), do nothing;
+* if a **successful** build already exists for exactly that pair
+  (same SHA, same resolved input digests), do nothing - the desired
+  artifact exists, and the selector resolves to it;
 * if a build is in flight for an older SHA, let it finish (no
   cancellation churn) and queue the newer SHA - at most one pending
   build per source exists at a time, so a push loop produces one build
   of the final SHA, not N PipelineRuns;
+* **a failed attempt for the current pair is never retried while the
+  desired state is unchanged.** Re-running it would only reproduce the
+  failure and burn a PipelineRun, so the condition (`BuildFailing` /
+  `TestFailing`) is the standing state. A new attempt happens only
+  when the desired pair actually changes - a new push (new SHA), a
+  further runtime/extension input change (new digests) - or on the
+  manual rebuild annotation (`kalfda.org/rebuild=true`), which is the
+  explicit "try again" escape hatch (and the intended path after
+  pinning an input back to a digest whose attempt failed: the failed
+  attempt is not silently re-run). Because the existence check is
+  against the set of attempts, not the newest one, an input tag
+  flipping A -> B -> A is fully free once a successful (SHA, A) build
+  exists: flipping back creates no build, rolls nothing, and churns no
+  conditions - the only remaining cost of flip-flopping inputs is the
+  resolver's own resolution traffic;
 * a build is only *wanted* while its source exists; in-flight builds
   of a deleted source are left to complete (their images are
   immutable-tagged and GC-able), but no new ones are created.
