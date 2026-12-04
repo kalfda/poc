@@ -4,11 +4,11 @@ metadata:
   labels:
     app.kubernetes.io/name: build-operator
     app.kubernetes.io/managed-by: kustomize
-  name: manager-rolebinding
+  name: kalfda-build-operator
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: manager-role
+  name: kalfda-build-operator
 subjects:
 - kind: ServiceAccount
   name: controller-manager

@@ -11,19 +11,23 @@
 #     SA-token discovery doc + JWKS, publicly reachable with a trusted
 #     cert, since the API server serves a self-signed chain)
 #   * the IAM OIDC provider + the kalfda-order-processor role (trust:
-#     system:serviceaccount:<ns>:order-processor) with an sqs-consume
-#     policy
+#     system:serviceaccount:<ns>:<fn>) with an sqs-consume policy
 #   * patches the cluster's serviceAccountIssuer to the mirror
 #     (NOTE: cluster-affecting - rolls the API servers once)
+#   * the KEDA TriggerAuthentication `kalfda-keda-aws` (+ its AWS-keys
+#     secret) in the target namespace: the ScaledObject's aws-sqs-queue
+#     scaler authenticates with cluster-admin-provided credentials
+#     (KEDA's operator cannot assume per-function IRSA)
 #
 # The mirror must be REFRESHED when the cluster's service-account
 # signing keys rotate (re-run this script; it re-uploads the JWKS).
 #
-# Usage: AWS_PROFILE=maschmid-serverless-qe ./aws-setup.sh [namespace]
+# Usage: AWS_PROFILE=maschmid-serverless-qe ./aws-setup.sh [namespace] [function]
 set -euo pipefail
 
 export AWS_PROFILE="${AWS_PROFILE:-maschmid-serverless-qe}"
 NS="${1:-kalfda-build}"
+FN="${2:-order-processor}"
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 REGION=$(aws configure get region)
 BUCKET="kalfda-oidc-$ACCOUNT"
@@ -31,9 +35,9 @@ ISSUER="https://$BUCKET.s3.$REGION.amazonaws.com"
 QUEUE_NAME=kalfda-order-processor
 QUEUE_URL="https://sqs.$REGION.amazonaws.com/$ACCOUNT/$QUEUE_NAME"
 QUEUE_ARN="arn:aws:sqs:$REGION:$ACCOUNT:$QUEUE_NAME"
-ROLE_NAME=kalfda-order-processor
+ROLE_NAME=kalfda-$FN
 
-echo "account: $ACCOUNT  region: $REGION  namespace: $NS"
+echo "account: $ACCOUNT  region: $REGION  namespace: $NS  function: $FN"
 
 # --- 1. SQS queue -----------------------------------------------------
 aws sqs create-queue --queue-name $QUEUE_NAME \
@@ -82,7 +86,7 @@ cat > /tmp/kalfda-trust.json <<EOF
     "Effect": "Allow",
     "Principal": {"Federated": "arn:aws:iam::$ACCOUNT:oidc-provider/$BUCKET.s3.$REGION.amazonaws.com"},
     "Action": "sts:AssumeRoleWithWebIdentity",
-    "Condition": {"StringEquals": {"$BUCKET.s3.$REGION.amazonaws.com:sub": "system:serviceaccount:$NS:order-processor"}}
+    "Condition": {"StringEquals": {"$BUCKET.s3.$REGION.amazonaws.com:sub": "system:serviceaccount:$NS:$FN"}}
   }]
 }
 EOF
@@ -104,6 +108,50 @@ aws iam put-role-policy --role-name $ROLE_NAME --policy-name sqs-consume \
 
 echo
 echo "role: arn:aws:iam::$ACCOUNT:role/$ROLE_NAME"
+
+# --- 5. KEDA TriggerAuthentication in the function namespace ----------
+# The scaler's credentials: cluster-admin-provided LONG-LIVED AWS keys
+# (the KEDA operator is not the function pod and cannot use its IRSA
+# identity; and the aws-sqs-queue scaler has no session-token
+# parameter, so temporary/SSO credentials do not work here).
+# Source: KALFDA_KEDA_AWS_ACCESS_KEY_ID / KALFDA_KEDA_AWS_SECRET_ACCESS_KEY
+# env if set; else copied from the existing kalfda-build/kalfda-keda-aws
+# secret (where the admin put them for the first walkthrough).
+# Same secret/TriggerAuthentication names the serving-operator's
+# ScaledObject references: kalfda-keda-aws.
+KEDA_KEY="${KALFDA_KEDA_AWS_ACCESS_KEY_ID:-}"
+KEDA_SECRET="${KALFDA_KEDA_AWS_SECRET_ACCESS_KEY:-}"
+if [ -n "$KEDA_KEY" ]; then
+    oc -n "$NS" create secret generic kalfda-keda-aws \
+        --from-literal=AWS_ACCESS_KEY_ID="$KEDA_KEY" \
+        --from-literal=AWS_SECRET_ACCESS_KEY="$KEDA_SECRET" \
+        --dry-run=client -o yaml | oc apply -f -
+elif oc get secret kalfda-keda-aws -n kalfda-build >/dev/null 2>&1; then
+    oc get secret kalfda-keda-aws -n kalfda-build -o json \
+        | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; json.dump({"apiVersion":"v1","kind":"Secret","metadata":{"name":"kalfda-keda-aws"},"type":"Opaque","data":d}, sys.stdout)' \
+        | oc apply -n "$NS" -f - >/dev/null
+    echo "keda credentials copied from kalfda-build/kalfda-keda-aws"
+else
+    echo "ERROR: no long-lived AWS keys for the KEDA scaler." >&2
+    echo "Set KALFDA_KEDA_AWS_ACCESS_KEY_ID / KALFDA_KEDA_AWS_SECRET_ACCESS_KEY," >&2
+    echo "or create the kalfda-keda-aws secret in kalfda-build first." >&2
+    exit 1
+fi
+oc -n "$NS" apply -f - <<'EOF'
+apiVersion: keda.sh/v1alpha1
+kind: TriggerAuthentication
+metadata:
+  name: kalfda-keda-aws
+spec:
+  secretTargetRef:
+    - key: AWS_ACCESS_KEY_ID
+      name: kalfda-keda-aws
+      parameter: awsAccessKeyID
+    - key: AWS_SECRET_ACCESS_KEY
+      name: kalfda-keda-aws
+      parameter: awsSecretAccessKey
+EOF
+echo "keda TriggerAuthentication kalfda-keda-aws present in $NS"
 echo
 echo "Credential CR to apply (the seam this setup plugs into):"
 cat <<EOF
