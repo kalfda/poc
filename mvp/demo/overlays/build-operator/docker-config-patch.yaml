@@ -1,0 +1,23 @@
+# Mount the kalfda-operator-registry-auth dockerconfigjson secret as
+# the go-containerregistry default keychain's config (DOCKER_CONFIG).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: controller-manager
+  namespace: system
+spec:
+  template:
+    spec:
+      containers:
+        - name: manager
+          env:
+            - name: DOCKER_CONFIG
+              value: /etc/kalfda-docker
+          volumeMounts:
+            - name: registry-auth
+              mountPath: /etc/kalfda-docker
+              readOnly: true
+      volumes:
+        - name: registry-auth
+          secret:
+            secretName: kalfda-operator-registry-auth

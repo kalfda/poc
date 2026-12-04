@@ -1,0 +1,18 @@
+# Demo overlay for the build-operator: image ref + the registry-client
+# auth the in-cluster operator needs (the local run used
+# ~/.docker/config.json; in-cluster it is a mounted dockerconfigjson
+# secret - see run.sh, which creates it from a pipeline-SA token).
+#
+# The eventual fix is a kubeconfig-based keychain (k8schain) in the
+# operator itself; this mount is the prototype stand-in.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../build-operator/config/default
+images:
+  - name: controller
+    newName: image-registry.openshift-image-registry.svc:5000/kalfda-build/build-operator
+    newTag: demo
+
+patches:
+  - path: docker-config-patch.yaml

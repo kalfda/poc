@@ -1,0 +1,10 @@
+# Demo overlay for the serving-operator: image ref only (it needs no
+# registry client - image refs flow through from Build status).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../serving-operator/config/default
+images:
+  - name: controller
+    newName: image-registry.openshift-image-registry.svc:5000/kalfda-build/serving-operator
+    newTag: demo
