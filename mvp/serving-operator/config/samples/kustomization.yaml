@@ -1,0 +1,7 @@
+## Append samples of your project ##
+resources:
+- kalfda_v1alpha1_function.yaml
+- kalfda_v1alpha1_trigger.yaml
+- kalfda_v1alpha1_invocationmode.yaml
+- kalfda_v1alpha1_credential.yaml
+# +kubebuilder:scaffold:manifestskustomizesamples

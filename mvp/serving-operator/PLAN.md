@@ -1,8 +1,49 @@
 # serving-operator — Function rollouts, Trigger wiring, Credentials
 
-What runs, where events come from, and who may reach what.
+## Status: increment 1 implemented (Function + seeding, on-cluster verified)
 
-## Scope
+operator-sdk/kubebuilder scaffold, module `github.com/kalfda/serving-operator`
+(local `replace` to `../build-operator` for the Build/BuildSource types).
+**KEDA/CMA 2.20 is installed on the cluster** (openshift-keda, including the
+HTTP add-on), so ScaledObject emission is unblocked.
+
+Implemented and verified on the SNO cluster (namespace kalfda-build):
+
+* **CRDs generated from Go types** (Function, Trigger, InvocationMode,
+  Credential - group `kalfda.org`; note the scaffold's default group
+  came out as `kalfda.kalfda.org` and both the groupName marker AND
+  the scheme's GroupVersion had to be fixed). Applied to the cluster;
+  the hand-written mvp/api/crds copies are superseded.
+* **Function controller**: resolves the Function's Build (buildRef
+  pin or the gated selector's newest Succeeded build of the source's
+  identity branch - failed/in-progress builds never roll), renders the
+  Deployment (build's image, config env/envFrom, OTel env-var contract,
+  deterministic tie-break on the selector), appends the capped roll log
+  (`via: seed | buildRef | buildSelector`), Ready condition.
+* **Seeding** (`buildsource_seed_controller.go`): one explicit,
+  user-patchable Function per BuildSource - SSA with field manager
+  `kalfda/serving-operator/seed` owning only sourceRef/selector/
+  ownerRef; config, credentials, minScale, buildRef are user-owned
+  fields the operator never writes. Deleting the BuildSource cascades.
+* **Verified live, the full loop**: push -> new Build -> PipelineRun
+  (tests + build + push) -> Build Succeeded -> Function auto-rolled ->
+  new pod serving the changed handler's response. The seeded
+  Function's roll log shows both rolls.
+
+Notes / gotchas:
+
+* `oc get functions` resolves to `functions.functions.dev` - use
+  `oc get functions.kalfda.org` (same class of collision as builds)
+* SSA on typed objects requires TypeMeta populated (APIVersion+Kind),
+  else "invalid object type: /, Kind="
+* RBAC installs as `kalfda-serving-operator` role/binding (the
+  manager-role name collision with git-poc/build-operator)
+* Deployments run 1 replica by default until the Trigger controller
+  emits the mode's ScaledObject (scale-to-zero is wired through the
+  mode's scaler, not the Function); the http add-on's machinery is
+  present for that increment
+
+## Scope (original plan)
 
 1. **Function controller**
    - Reconcile a Function to a Deployment + KEDA ScaledObject

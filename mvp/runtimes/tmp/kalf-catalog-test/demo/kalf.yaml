@@ -1,5 +1,0 @@
-apiVersion: kalfda.org/function/v1alpha1
-runtime: go
-interface: typed
-eventtypes: com.amazonaws.s3.ObjectCreated
-extensions: aws
