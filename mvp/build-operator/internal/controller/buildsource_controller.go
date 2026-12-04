@@ -206,12 +206,21 @@ func (r *BuildSourceReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 // BuildSource's repository: via its RepositoryClaim (the git plane
 // copies repository-scoped credentials into the user's namespace), or
 // via the spec's URL + authSecretRef.
-func (r *BuildSourceReconciler) resolveRepository(ctx context.Context, bs *buildv1alpha1.BuildSource) (cloneURL, username, password string, requeue bool, err error) {
+func (r *BuildSourceReconciler) resolveRepository(ctx context.Context, bs *buildv1alpha1.BuildSource) (string, string, string, bool, error) {
+	return resolveRepository(ctx, r.Client, bs)
+}
+
+// resolveRepository returns the clone URL and credentials for a
+// BuildSource's repository (shared by the BuildSource and Build
+// controllers): via its RepositoryClaim (the git plane copies
+// repository-scoped credentials into the user's namespace), or via the
+// spec's URL + authSecretRef.
+func resolveRepository(ctx context.Context, c client.Client, bs *buildv1alpha1.BuildSource) (cloneURL, username, password string, requeue bool, err error) {
 	spec := bs.Spec.Repository
 	switch {
 	case spec.RepositoryClaimRef != nil && spec.RepositoryClaimRef.Name != "":
 		var claim gitpocv1.RepositoryClaim
-		if err := r.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: spec.RepositoryClaimRef.Name}, &claim); err != nil {
+		if err := c.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: spec.RepositoryClaimRef.Name}, &claim); err != nil {
 			return "", "", "", true, fmt.Errorf("repository claim not found: %w", err)
 		}
 		if claim.Status.CloneURLHTTP == "" {
@@ -220,7 +229,7 @@ func (r *BuildSourceReconciler) resolveRepository(ctx context.Context, bs *build
 		cloneURL = claim.Status.CloneURLHTTP
 		if ref := claim.Status.CredentialsSecretRef; ref != nil {
 			var secret corev1.Secret
-			if err := r.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: ref.Name}, &secret); err == nil {
+			if err := c.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: ref.Name}, &secret); err == nil {
 				username, password = string(secret.Data["username"]), string(secret.Data["password"])
 			}
 		}
@@ -228,7 +237,7 @@ func (r *BuildSourceReconciler) resolveRepository(ctx context.Context, bs *build
 		cloneURL = spec.URL
 		if spec.AuthSecretRef != nil && spec.AuthSecretRef.Name != "" {
 			var secret corev1.Secret
-			if err := r.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: spec.AuthSecretRef.Name}, &secret); err == nil {
+			if err := c.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: spec.AuthSecretRef.Name}, &secret); err == nil {
 				username, password = string(secret.Data["username"]), string(secret.Data["password"])
 			}
 		}

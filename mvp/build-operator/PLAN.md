@@ -33,11 +33,16 @@ git-poc's gitea, local execution against the kubeconfig):
 
 Known gaps / notes:
 
-* **Digest resolution not implemented** - input refs recorded as
-  declared (localhost/... tags); needs reachable registry + resolver
-  (fold into increment 2, since PipelineRuns need pullable images
-  anyway - push the runtime/extension images to the SNO internal
-  registry or a mirror)
+* Digest resolution is Build-controller-side (resolve at emission, not
+  on the CR): Runtime/Extension `status.resolvedImages` are still unset
+  - the resolver controller remains TODO, as does input history /
+  rebuildPolicy / rollback tooling on the CRs
+* Per-run PVCs (no shared dependency-cache workspaces yet); the test
+  invocation re-runs the src stage (no layer cache sharing between the
+  test and build pods)
+* Push secret uses a 1-year pipeline-SA token (prototype; robot/builder
+  account is the production shape); TLS verification disabled for the
+  internal registry in buildah (cluster CA)
 * Push detection currently happens on operator restart / Runtime or
   Extension changes - the periodic git poll backstop and the operator
   webhook endpoint are TODO (git-plane component)

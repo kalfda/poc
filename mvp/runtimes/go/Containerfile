@@ -36,3 +36,10 @@ RUN go build -o /bin/materialize . && cp /bin/materialize /bin/create
 COPY build.sh /bin/build
 COPY test.sh /bin/test
 COPY files/ /opt/kalfda/runtime/
+
+# the runtime's build Containerfile: the second half of every composed
+# function build (everything from the platform preamble's "src" stage
+# down). The Runtime CR's containerfile label/field names this path; the
+# image carries the file. The catalog's runtime.yaml embeds the same
+# content for the kalf CLI's local composition.
+COPY build-containerfile /opt/kalfda/Containerfile
