@@ -1,0 +1,6 @@
+# Containerfile for the kalfda sqs adapter: one generic image per
+# transport, written once, identical across all runtimes and languages.
+FROM registry.access.redhat.com/ubi9/ubi-minimal:latest
+COPY adapter /bin/adapter
+USER 1001
+ENTRYPOINT ["/bin/adapter"]

@@ -1,5 +1,14 @@
 # sqs-adapter — the reference transport adapter
 
+## Status: implemented and verified end-to-end (real SQS, cluster, IRSA)
+
+Adapter + contract doc + Containerfile + standalone e2e (podman,
+real SQS, cluster-built function image) done. Verified on-cluster as
+the serving-operator's Trigger sidecar: IRSA via the projected
+web-identity token, CloudEvents delivery, ack-on-2xx, scale-to-zero
+around it. Remaining: the OTel envelope is phase-2 (structured logs
+are the MVP envelope, see CONTRACT.md).
+
 One generic image, one mode. The universal fallback that gives every
 runtime SQS support with zero per-runtime work.
 
