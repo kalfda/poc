@@ -1,6 +1,46 @@
 # serving-operator — Function rollouts, Trigger wiring, Credentials
 
-## Status: increment 1 implemented (Function + seeding, on-cluster verified)
+## Status: increment 2 implemented (Trigger wiring, scale-to-zero verified on-cluster)
+
+Increment 1 (Function + seeding, on-cluster verified) plus:
+
+* **Trigger wiring is rendered by the Function controller**: the
+  Trigger's mode resolves to an adapter sidecar (image from the
+  InvocationMode CR, `QUEUE_URL`/`AWS_REGION`/default-eventtype env)
+  and to a KEDA ScaledObject (aws-sqs-queue scaler, min from
+  minScale, `kalfda-keda-aws` TriggerAuthentication, applied via the
+  dynamic client with SSA). Any pod-template change rolls via the
+  template hash (new image, config, added adapter, credentials).
+* **aws-irsa credentials**: dedicated per-function ServiceAccount +
+  projected web-identity token (`sts.amazonaws.com` audience),
+  `AWS_ROLE_ARN`/`AWS_WEB_IDENTITY_TOKEN_FILE` on every container
+  in the pod (function and adapter share the identity). No EKS
+  webhook dependency - the SDK exchanges the token natively.
+* **Trigger controller**: validation + conditions only (the wiring
+  itself is the Function's): `FunctionNotFound`, `ModeNotFound`,
+  `CredentialNotFound`, and the `permittedSources` admission check
+  -> `SourceUnauthorized`.
+* **Verified live, the full skeleton loop**: Trigger + Credential
+  applied -> pod rolled with adapter sidecar -> ScaledObject Ready ->
+  replicas 0 (empty queue) -> real SQS message sent -> KEDA scales
+  0 -> 1 (~90s, KEDA-poll dominated) -> adapter IRSA-assumes the
+  role, delivers the CloudEvents envelope, handler 200, message
+  deleted -> scale back to 0 (~5.5 min: 30s stabilization window +
+  scaler polling).
+
+Notes / gotchas (increment 2):
+
+* `unstructured.SetNestedMap` deep-copies values: plain Go `int`/
+  `int32` panic ("cannot deep copy int") - every numeric field in the
+  ScaledObject manifest must be `int64`
+* the IRSA env/volume-mount injection must run AFTER the adapter
+  container is appended, or the sidecar falls back to EC2 IMDS and
+  can't reach SQS
+* RBAC gap: `config/rbac/` has no `keda.sh/scaledobjects` rule yet
+  - required before any in-cluster operator Deployment (local
+  `make run` with admin creds works as-is)
+* scaffold `test/e2e` fails at its image-build BeforeSuite (Dockerfile
+  pins golang:1.24, go.mod requires >= 1.25)
 
 operator-sdk/kubebuilder scaffold, module `github.com/kalfda/serving-operator`
 (local `replace` to `../build-operator` for the Build/BuildSource types).
