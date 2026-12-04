@@ -60,6 +60,9 @@ type FunctionReconciler struct {
 }
 
 // +kubebuilder:rbac:groups=kalfda.org,resources=functions,verbs=get;list;watch;create;update;patch;delete
+
+// the ScaledObject is applied via the dynamic client (SSA)
+// +kubebuilder:rbac:groups=keda.sh,resources=scaledobjects,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=kalfda.org,resources=functions/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=build.kalfda.org,resources=builds;buildsources,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
@@ -96,8 +99,16 @@ func (r *FunctionReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, err
 	}
 	var trigger *servingv1alpha1.Trigger
-	if len(triggers) > 0 {
-		trigger = &triggers[0] // phase 1: one Trigger per function
+	for i := range triggers {
+		// only a validated, authorized Trigger is wiring material: one
+		// whose Ready condition is False (function missing, source not
+		// permitted, credential missing) must never reach the pod -
+		// the unauthorized-Trigger failure path depends on this
+		if c := meta.FindStatusCondition(triggers[i].Status.Conditions, "Ready"); c == nil || c.Status != metav1.ConditionTrue {
+			continue
+		}
+		trigger = &triggers[i] // phase 1: one Trigger per function
+		break
 	}
 	credentials, err := r.credentialsFor(ctx, &fn)
 	if err != nil {

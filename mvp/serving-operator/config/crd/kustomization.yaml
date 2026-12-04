@@ -2,10 +2,10 @@
 # since it depends on service name and namespace that are out of this kustomize package.
 # It should be run by config/default
 resources:
-- bases/kalfda.kalfda.org_functions.yaml
-- bases/kalfda.kalfda.org_triggers.yaml
-- bases/kalfda.kalfda.org_invocationmodes.yaml
-- bases/kalfda.kalfda.org_credentials.yaml
+- bases/kalfda.org_functions.yaml
+- bases/kalfda.org_triggers.yaml
+- bases/kalfda.org_invocationmodes.yaml
+- bases/kalfda.org_credentials.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:
