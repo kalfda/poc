@@ -4,7 +4,8 @@
 # Creates a function (`kalf create`), pushes it to a provisioned repo,
 # watches it build (tests + image), get seeded as a Function, wired to
 # a real SQS queue via a Trigger + IRSA credential, scale to zero, and
-# process a message (0 -> 1 -> ack -> 0). Then runs the failure-path
+# process a REAL s3 ObjectCreated event (S3 -> SQS -> function:
+# 0 -> 1 -> ack -> 0). Then runs the failure-path
 # assertions (what makes the demo a test).
 #
 # Usage:
@@ -131,6 +132,7 @@ aws sts get-caller-identity >/dev/null || fail "aws credentials not working"
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 REGION=$(aws configure get region)
 QUEUE_URL="https://sqs.$REGION.amazonaws.com/$ACCOUNT/kalfda-order-processor"
+EVENTS_BUCKET="kalfda-events-$ACCOUNT"
 REG="$(oc get route default-route -n openshift-image-registry -o jsonpath='{.spec.host}')"
 pass "preflight (account $ACCOUNT, region $REGION, registry $REG)"
 
@@ -447,16 +449,21 @@ wait_until "replicas == 0" 600 \
 
 # --- 7. the message: 0 -> 1 -> ack -> 0 -----------------------------------
 
-step "send message (S3Event payload, typed via the aws extension)"
-MSG='{"Records":[{"eventName":"ObjectCreated:Put","s3":{"bucket":{"name":"kalfda-demo"},"object":{"key":"hello.txt"}}}]}'
-MSGID=$(aws sqs send-message --queue-url "$QUEUE_URL" --message-body "$MSG" \
-    --query MessageId --output text)
-pass "sent: $MSGID"
+step "upload to s3 (REAL ObjectCreated event: S3 -> SQS -> function)"
+# S3 itself generates and delivers the event to the queue; what the
+# function receives is exactly what S3 sent (no synthetic send-message)
+KEY="demos/$(date +%Y%m%d%H%M%S)-hello.txt"
+printf 'kalfda demo: hello from s3\n' > /tmp/kalfda-demo-hello.txt
+aws s3 cp /tmp/kalfda-demo-hello.txt "s3://$EVENTS_BUCKET/$KEY" >/dev/null
+pass "uploaded: s3://$EVENTS_BUCKET/$KEY"
 
 wait_until "scaled up (0 -> 1)" 600 \
     bash -c "[ \"\$(oc get deployment $FN -n $NS -o jsonpath='{.spec.replicas}')\" = 1 ]"
-wait_until "message delivered + acked (200)" 300 \
-    bash -c "oc logs -n $NS -l app=$FN -c adapter 2>/dev/null | grep '$MSGID.*200'"
+# the typed handler logs every object it processes - greping for the
+# unique key proves the real event traversed the whole chain and was
+# decoded + dispatched as com.amazonaws.s3.ObjectCreated
+wait_until "function processed s3://$EVENTS_BUCKET/$KEY" 300 \
+    bash -c "oc logs -n $NS -l app=$FN -c function 2>/dev/null | grep -F '$KEY'"
 # a poll, not an instant assert: the adapter's "delivered -> 200" log
 # line precedes the delete, and SQS attribute propagation lags
 wait_until "message gone from the queue (acked)" 120 \

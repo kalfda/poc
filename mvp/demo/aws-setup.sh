@@ -36,6 +36,8 @@ QUEUE_NAME=kalfda-order-processor
 QUEUE_URL="https://sqs.$REGION.amazonaws.com/$ACCOUNT/$QUEUE_NAME"
 QUEUE_ARN="arn:aws:sqs:$REGION:$ACCOUNT:$QUEUE_NAME"
 ROLE_NAME=kalfda-$FN
+EVENTS_BUCKET="kalfda-events-$ACCOUNT"
+EVENTS_BUCKET_ARN="arn:aws:s3:::$EVENTS_BUCKET"
 
 echo "account: $ACCOUNT  region: $REGION  namespace: $NS  function: $FN"
 
@@ -43,6 +45,42 @@ echo "account: $ACCOUNT  region: $REGION  namespace: $NS  function: $FN"
 aws sqs create-queue --queue-name $QUEUE_NAME \
     --attributes '{"VisibilityTimeout":"30"}' --query QueueUrl --output text >/dev/null
 echo "queue: $QUEUE_URL"
+
+# --- 1b. S3 events bucket + notification -> SQS -----------------------
+# The demo's event source: uploads to this bucket generate REAL
+# ObjectCreated events, delivered by S3 itself to the queue above
+# (what the adapter consumes is exactly what S3 sent - not a synthetic
+# sqs send-message).
+aws s3api create-bucket --bucket $EVENTS_BUCKET --region $REGION \
+    --create-bucket-configuration LocationConstraint=$REGION >/dev/null 2>&1 || true
+# the queue must allow S3 to SendMessage before the notification
+# configuration is accepted (S3 validates the grant at config time)
+cat > /tmp/kalfda-queue-policy.json <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": {"Service": "s3.amazonaws.com"},
+    "Action": "sqs:SendMessage",
+    "Resource": "$QUEUE_ARN",
+    "Condition": {"ArnEquals": {"aws:SourceArn": "$EVENTS_BUCKET_ARN"}}
+  }]
+}
+EOF
+aws sqs set-queue-attributes --queue-url "$QUEUE_URL" \
+    --attributes "$(python3 -c "import json,sys; print(json.dumps({'Policy': open('/tmp/kalfda-queue-policy.json').read()}))")" >/dev/null
+cat > /tmp/kalfda-notification.json <<EOF
+{
+  "QueueConfigurations": [{
+    "Id": "kalfda-events-to-sqs",
+    "QueueArn": "$QUEUE_ARN",
+    "Events": ["s3:ObjectCreated:*"]
+  }]
+}
+EOF
+aws s3api put-bucket-notification-configuration --bucket $EVENTS_BUCKET \
+    --notification-configuration file:///tmp/kalfda-notification.json
+echo "events: s3://$EVENTS_BUCKET (ObjectCreated -> $QUEUE_NAME)"
 
 # --- 2. S3 OIDC mirror ------------------------------------------------
 aws s3api create-bucket --bucket $BUCKET --region $REGION \

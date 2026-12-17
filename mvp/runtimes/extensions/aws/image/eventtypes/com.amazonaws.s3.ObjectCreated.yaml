@@ -23,6 +23,7 @@ imports:
 
 # imports merged into handler.go at create time (the stub's context)
 stubImports:
+  - log
   - kalfda.example/aws
 
 # rendered into the generated dispatch map in main.go: the bridge from
@@ -38,7 +39,11 @@ adapter: |
         if err := onS3ObjectCreated(ctx, e); err != nil {
             return "", err
         }
-        return fmt.Sprintf("processed %d s3 records", len(e.Records)), nil
+        first := ""
+        if len(e.Records) > 0 {
+            first = e.Records[0].S3.Object.Key
+        }
+        return fmt.Sprintf("processed %d s3 records (%s)", len(e.Records), first), nil
     },
 
 # rendered into handler.go at function creation (once-only, user-owned)
@@ -47,7 +52,9 @@ handlerStub: |
     // Typed via the aws extension: the CloudEvents body is decoded into
     // an events.S3Event-shaped structure before your handler runs.
     func onS3ObjectCreated(ctx context.Context, s3Event aws.S3Event) error {
-        // TODO: process the s3 event (records are in s3Event.Records)
+        for _, r := range s3Event.Records {
+            log.Printf("s3 object created: %s/%s (%s)", r.S3.Bucket.Name, r.S3.Object.Key, r.EventName)
+        }
         return nil
     }
 
