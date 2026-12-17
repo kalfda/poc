@@ -60,9 +60,11 @@ type FunctionReconciler struct {
 }
 
 // +kubebuilder:rbac:groups=kalfda.org,resources=functions,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=kalfda.org,resources=functions/finalizers,verbs=update
 
 // the ScaledObject is applied via the dynamic client (SSA)
 // +kubebuilder:rbac:groups=keda.sh,resources=scaledobjects,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=keda.sh,resources=scaledobjects/finalizers,verbs=update
 // +kubebuilder:rbac:groups=kalfda.org,resources=functions/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=build.kalfda.org,resources=builds;buildsources,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete

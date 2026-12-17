@@ -38,6 +38,12 @@ rules:
   - list
   - watch
 - apiGroups:
+  - build.kalfda.org
+  resources:
+  - buildsources/finalizers
+  verbs:
+  - update
+- apiGroups:
   - kalfda.kalfda.org
   resources:
   - credentials
@@ -91,6 +97,12 @@ rules:
 - apiGroups:
   - kalfda.org
   resources:
+  - functions/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - kalfda.org
+  resources:
   - functions/status
   - triggers/status
   verbs:
@@ -109,3 +121,9 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - keda.sh
+  resources:
+  - scaledobjects/finalizers
+  verbs:
+  - update

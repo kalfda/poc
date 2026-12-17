@@ -7,6 +7,7 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - persistentvolumeclaims
   - secrets
   verbs:
   - create
@@ -27,6 +28,13 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - build.kalfda.org
+  resources:
+  - builds/finalizers
+  - buildsources/finalizers
+  verbs:
+  - update
 - apiGroups:
   - build.kalfda.org
   resources:

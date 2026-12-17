@@ -8,3 +8,5 @@ images:
   - name: controller
     newName: image-registry.openshift-image-registry.svc:5000/kalfda-build/serving-operator
     newTag: demo
+patches:
+  - path: pull-policy-patch.yaml

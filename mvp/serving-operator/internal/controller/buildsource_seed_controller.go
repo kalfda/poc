@@ -52,6 +52,7 @@ type BuildSourceSeedReconciler struct {
 }
 
 // +kubebuilder:rbac:groups=build.kalfda.org,resources=buildsources,verbs=get;list;watch
+// +kubebuilder:rbac:groups=build.kalfda.org,resources=buildsources/finalizers,verbs=update
 // +kubebuilder:rbac:groups=kalfda.org,resources=functions,verbs=get;list;watch;create;update;patch;delete
 
 func (r *BuildSourceSeedReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {

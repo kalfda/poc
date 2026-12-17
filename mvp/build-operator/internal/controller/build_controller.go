@@ -56,6 +56,9 @@ type BuildReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
 
+	// APIReader: uncached reads (Secrets) - see BuildSourceReconciler
+	APIReader client.Reader
+
 	// Registry resolves tags to digests and reads files from image layers.
 	Registry *registry.Client
 	// Dynamic talks to PipelineRuns (tekton.dev/v1) without a typed scheme.
@@ -66,6 +69,7 @@ type BuildReconciler struct {
 // +kubebuilder:rbac:groups=build.kalfda.org,resources=builds/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=build.kalfda.org,resources=runtimes;extensions;buildsources,verbs=get;list;watch
 // +kubebuilder:rbac:groups=tekton.dev,resources=pipelineruns,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=create;get;list;watch;delete
 // +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;create;delete
 
 var pipelineRunGVR = schema.GroupVersionResource{Group: "tekton.dev", Version: "v1", Resource: "pipelineruns"}
@@ -92,7 +96,7 @@ func (r *BuildReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	if err := r.Get(ctx, types.NamespacedName{Namespace: build.Namespace, Name: build.Spec.SourceRef}, &bs); err != nil {
 		return ctrl.Result{}, fmt.Errorf("buildsource %s not found: %w", build.Spec.SourceRef, err)
 	}
-	cloneURL, username, password, requeue, err := resolveRepository(ctx, r.Client, &bs)
+	cloneURL, username, password, requeue, err := resolveRepository(ctx, r.Client, r.APIReader, &bs)
 	if err != nil || requeue {
 		if requeue {
 			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil

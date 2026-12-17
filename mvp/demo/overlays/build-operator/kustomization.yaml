@@ -16,3 +16,4 @@ images:
 
 patches:
   - path: docker-config-patch.yaml
+  - path: resources-patch.yaml

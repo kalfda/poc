@@ -48,11 +48,20 @@ import (
 type BuildSourceReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+
+	// APIReader reads objects straight from the API server (no
+	// informer cache): used for Secrets, so the cached client never
+	// starts a cluster-wide Secret informer (which would LIST every
+	// secret in the cluster - OOM-bait on clusters with large
+	// namespaces of ballast secrets)
+	APIReader client.Reader
 }
 
 // +kubebuilder:rbac:groups=build.kalfda.org,resources=buildsources,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=build.kalfda.org,resources=buildsources/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=build.kalfda.org,resources=builds,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=build.kalfda.org,resources=builds/finalizers,verbs=update
+// +kubebuilder:rbac:groups=build.kalfda.org,resources=buildsources/finalizers,verbs=update
 // +kubebuilder:rbac:groups=build.kalfda.org,resources=builds/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=build.kalfda.org,resources=runtimes;extensions,verbs=get;list;watch
 // +kubebuilder:rbac:groups=git.kalfda.org,resources=repositoryclaims,verbs=get;list;watch
@@ -207,7 +216,7 @@ func (r *BuildSourceReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 // copies repository-scoped credentials into the user's namespace), or
 // via the spec's URL + authSecretRef.
 func (r *BuildSourceReconciler) resolveRepository(ctx context.Context, bs *buildv1alpha1.BuildSource) (string, string, string, bool, error) {
-	return resolveRepository(ctx, r.Client, bs)
+	return resolveRepository(ctx, r.Client, r.APIReader, bs)
 }
 
 // resolveRepository returns the clone URL and credentials for a
@@ -215,7 +224,7 @@ func (r *BuildSourceReconciler) resolveRepository(ctx context.Context, bs *build
 // controllers): via its RepositoryClaim (the git plane copies
 // repository-scoped credentials into the user's namespace), or via the
 // spec's URL + authSecretRef.
-func resolveRepository(ctx context.Context, c client.Client, bs *buildv1alpha1.BuildSource) (cloneURL, username, password string, requeue bool, err error) {
+func resolveRepository(ctx context.Context, c client.Client, secrets client.Reader, bs *buildv1alpha1.BuildSource) (cloneURL, username, password string, requeue bool, err error) {
 	spec := bs.Spec.Repository
 	switch {
 	case spec.RepositoryClaimRef != nil && spec.RepositoryClaimRef.Name != "":
@@ -229,7 +238,7 @@ func resolveRepository(ctx context.Context, c client.Client, bs *buildv1alpha1.B
 		cloneURL = claim.Status.CloneURLHTTP
 		if ref := claim.Status.CredentialsSecretRef; ref != nil {
 			var secret corev1.Secret
-			if err := c.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: ref.Name}, &secret); err == nil {
+			if err := secrets.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: ref.Name}, &secret); err == nil {
 				username, password = string(secret.Data["username"]), string(secret.Data["password"])
 			}
 		}
@@ -237,7 +246,7 @@ func resolveRepository(ctx context.Context, c client.Client, bs *buildv1alpha1.B
 		cloneURL = spec.URL
 		if spec.AuthSecretRef != nil && spec.AuthSecretRef.Name != "" {
 			var secret corev1.Secret
-			if err := c.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: spec.AuthSecretRef.Name}, &secret); err == nil {
+			if err := secrets.Get(ctx, types.NamespacedName{Namespace: bs.Namespace, Name: spec.AuthSecretRef.Name}, &secret); err == nil {
 				username, password = string(secret.Data["username"]), string(secret.Data["password"])
 			}
 		}

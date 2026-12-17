@@ -204,36 +204,72 @@ else
     SVC_REG=image-registry.openshift-image-registry.svc:5000
     BUILD_OP_IMG="${KALFDA_BUILD_OPERATOR_IMAGE:-}"
     SERVE_OP_IMG="${KALFDA_SERVING_OPERATOR_IMAGE:-}"
+    # the operator images are pushed to kalfda-build, but the
+    # authfile written by push-images.sh carries a $NS-scoped pipeline
+    # token - mint a kalfda-build one (its pipeline SA holds
+    # system:image-pusher; make sure, like for $NS above)
+    oc get sa pipeline -n kalfda-build >/dev/null 2>&1 \
+        || oc create sa pipeline -n kalfda-build >/dev/null
+    oc policy add-role-to-user system:image-pusher -z pipeline -n kalfda-build >/dev/null
+    OP_TOKEN="$(oc create token pipeline -n kalfda-build --duration=8760h)"
+    OP_AUTHFILE="$(mktemp)"
+    chmod 600 "$OP_AUTHFILE"
+    python3 - "$REG" "$OP_TOKEN" "$OP_AUTHFILE" <<'PYEOF'
+import json, sys, base64
+reg, token, path = sys.argv[1:]
+auth = base64.b64encode(f'pipeline:{token}'.encode()).decode()
+json.dump({'auths': {reg: {'auth': auth}}}, open(path, 'w'))
+PYEOF
     if [ -z "$BUILD_OP_IMG" ]; then
-        podman build -q -t "$REG/kalfda-build/build-operator:demo" "$MVP/build-operator" >/dev/null
-        podman push --tls-verify=false --authfile "$HOME/.docker/config.json" \
+        podman build -q -f "$MVP/build-operator/Dockerfile" \
+            -t "$REG/kalfda-build/build-operator:demo" "$REPO_ROOT" >/dev/null
+        podman push --tls-verify=false --authfile "$OP_AUTHFILE" \
             "$REG/kalfda-build/build-operator:demo" >/dev/null
         BUILD_OP_IMG="$SVC_REG/kalfda-build/build-operator:demo"
     fi
     if [ -z "$SERVE_OP_IMG" ]; then
-        podman build -q -t "$REG/kalfda-build/serving-operator:demo" "$MVP/serving-operator" >/dev/null
-        podman push --tls-verify=false --authfile "$HOME/.docker/config.json" \
+        podman build -q -f "$MVP/serving-operator/Dockerfile" \
+            -t "$REG/kalfda-build/serving-operator:demo" "$REPO_ROOT" >/dev/null
+        podman push --tls-verify=false --authfile "$OP_AUTHFILE" \
             "$REG/kalfda-build/serving-operator:demo" >/dev/null
         SERVE_OP_IMG="$SVC_REG/kalfda-build/serving-operator:demo"
     fi
+    rm -f "$OP_AUTHFILE"
     # the operator namespaces must be able to pull their own images
     for opns in build-operator-system serving-operator-system; do
         oc create namespace "$opns" --dry-run=client -o yaml | oc apply -f - >/dev/null
-        oc policy add-role-to-user system:image-puller \
+        # system:serviceaccounts:<ns> is a group, so the grant must go
+        # to a group - add-role-to-user would bind a non-existent user
+        # and the kubelet's pulls would get 401s (ImagePullBackOff)
+        oc policy add-role-to-group system:image-puller \
             "system:serviceaccounts:$opns" -n kalfda-build >/dev/null
     done
     # the in-cluster build-operator's registry client: the local run
     # used ~/.docker/config.json; in-cluster it is this mounted secret
+    # (go-containerregistry's DefaultKeychain only understands the
+    # docker-config "auth" field - base64(user:password) - which is
+    # why this is written by hand instead of username/password fields)
     TOKEN="$(oc create token pipeline -n kalfda-build --duration=8760h)"
+    # the runtime/extension images it resolves digests for live in the
+    # demo namespace - the kalfda-build pipeline SA (whose token the
+    # operator uses) needs pull rights there
+    oc policy add-role-to-user system:image-puller \
+        system:serviceaccount:kalfda-build:pipeline -n "$NS" >/dev/null
     oc -n build-operator-system create secret generic kalfda-operator-registry-auth \
-        --from-literal=config.json="$(printf '{"auths":{"%s":{"username":"pipeline","password":"%s"}}}' "$REG" "$TOKEN")" \
+        --from-literal=config.json="$(python3 - "$REG" "$TOKEN" <<'PYEOF'
+import json, sys, base64
+reg, token = sys.argv[1:]
+auth = base64.b64encode(f'pipeline:{token}'.encode()).decode()
+print(json.dumps({'auths': {reg: {'auth': auth}}}))
+PYEOF
+)" \
         --dry-run=client -o yaml | oc apply -f - >/dev/null
     oc apply -k "$PWD/overlays/serving-operator" >/dev/null
     oc apply -k "$PWD/overlays/build-operator" >/dev/null
     wait_until "build-operator Deployment ready" 300 \
-        oc wait deployment controller-manager -n build-operator-system --for=condition=Available --timeout=5s
+        oc wait deployment build-operator-controller-manager -n build-operator-system --for=condition=Available --timeout=5s
     wait_until "serving-operator Deployment ready" 300 \
-        oc wait deployment controller-manager -n serving-operator-system --for=condition=Available --timeout=5s
+        oc wait deployment serving-operator-controller-manager -n serving-operator-system --for=condition=Available --timeout=5s
 fi
 
 # --- 3. namespace, repository, function source ----------------------------

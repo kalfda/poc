@@ -1,0 +1,24 @@
+# The kubebuilder scaffold caps the manager at 128Mi; the
+# build-operator reconciles large objects (PipelineRuns, composed
+# Containerfiles) and gets OOMKilled under that cap in-cluster.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: controller-manager
+  namespace: system
+spec:
+  template:
+    spec:
+      containers:
+        - name: manager
+          # the demo re-pushes the mutable :demo tag on every run - the
+          # scaffolded IfNotPresent would keep serving stale node-cached
+          # images
+          imagePullPolicy: Always
+          resources:
+            limits:
+              cpu: 500m
+              memory: 512Mi
+            requests:
+              cpu: 10m
+              memory: 256Mi
